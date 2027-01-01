@@ -1,21 +1,23 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pdf_core::{
     CertSignOptions, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
-    HeaderFooterConfig, ImageExportFormat, NewFormField, NormalizedRect, OcrRunOptions,
-    PageSizePreset, PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset, RgbColor,
-    SignatureExtractOptions, SigningIdentity, SigningTime, add_bookmark, add_form_field,
-    add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note,
-    add_text_annotation, add_watermark, build_or_update_search_index, burst_pdf, compare_pdfs,
+    HeaderFooterConfig, ImageExportFormat, MeasurementKind, MeasurementUnit, NewFormField,
+    NormPoint, NormalizedRect, OcrRunOptions, PageSizePreset, PdfALevel, PreflightProfile,
+    ProtectPermissions, RedactPreset, RgbColor, SignatureExtractOptions, SigningIdentity,
+    SigningTime, add_bookmark, add_form_field, add_header_footer_bates, add_highlight_rect,
+    add_redact_rect, add_stamp, add_sticky_note, add_text_annotation, add_watermark,
+    annotate_measurement, build_or_update_search_index, burst_pdf, calibrate_scale, compare_pdfs,
     compare_pdfs_all_pages, compress_pdf, create_template_pdf_localized, crop_pages,
     delete_bookmark, docx_to_pdf, export_pages_to_images, export_tables_to_csv,
     export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown,
     extract_signature_image, extract_tables, extract_text, fill_form_fields, flatten_pdf,
     images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_pdf,
-    inspect_signatures, list_bookmarks, list_form_fields, merge_pdfs, ocr_pdf_with_options,
-    parse_page_ranges, preflight_audit_with_profile, protect_pdf_with_permissions,
-    redact_text_patterns, render_page_png, resize_pages, rotate_pages, sanitize_pdf_deep,
-    search_local_index, search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
-    stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa,
+    inspect_signatures, list_bookmarks, list_form_fields, measure_on_page, merge_pdfs,
+    ocr_pdf_with_options, parse_page_ranges, preflight_audit_with_profile,
+    protect_pdf_with_permissions, redact_text_patterns, render_page_png, resize_pages,
+    rotate_pages, sanitize_pdf_deep, search_local_index, search_text, sign_pdf_with_certificate,
+    split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
+    validate_pdfa,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -41,6 +43,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "pdf_signatures",
     "pdf_search",
     "pdf_index_search",
+    "pdf_measure",
 ];
 
 /// Access-control policy for the opt-in stdio MCP server.
@@ -383,6 +386,9 @@ fn tool_definitions() -> Value {
         .cloned()
         .unwrap_or_default();
     if let Some(more) = tool_definitions_part2().as_array() {
+        tools.extend(more.iter().cloned());
+    }
+    if let Some(more) = tool_definitions_part3().as_array() {
         tools.extend(more.iter().cloned());
     }
     Value::Array(tools)
@@ -1499,7 +1505,12 @@ fn tool_definitions_part2() -> Value {
                             "output"
                     ]
             }
-    },
+    }
+    ])
+}
+
+fn tool_definitions_part3() -> Value {
+    json!([
     {
             "name": "pdf_index_build",
             "description": "Build or incrementally update a persistent JSON full-text search index for PDFs in a folder.",
@@ -1524,6 +1535,55 @@ fn tool_definitions_part2() -> Value {
                             "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 20 }
                     },
                     "required": ["index", "query"]
+            }
+    },
+    {
+            "name": "pdf_measure",
+            "description": "Compute calibrated distance, perimeter, or area on a PDF page using normalized [0..1] points.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "path": { "type": "string" },
+                            "page": { "type": "integer", "minimum": 1, "default": 1 },
+                            "kind": { "type": "string", "enum": ["distance", "perimeter", "area"], "default": "distance" },
+                            "points": { "type": "array", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] } },
+                            "unit": { "type": "string", "enum": ["pt", "in", "mm", "cm", "m", "ft"], "default": "mm" },
+                            "calibration": {
+                                    "type": "object",
+                                    "properties": {
+                                            "p1": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] },
+                                            "p2": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] },
+                                            "known_value": { "type": "number" },
+                                            "unit": { "type": "string", "enum": ["pt", "in", "mm", "cm", "m", "ft"] }
+                                    }
+                            }
+                    },
+                    "required": ["path", "points"]
+            }
+    },
+    {
+            "name": "pdf_annotate_measurement",
+            "description": "Measure distance, perimeter, or area on a PDF page and draw the vector overlay and label onto output.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "output": { "type": "string" },
+                            "page": { "type": "integer", "minimum": 1, "default": 1 },
+                            "kind": { "type": "string", "enum": ["distance", "perimeter", "area"], "default": "distance" },
+                            "points": { "type": "array", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] } },
+                            "unit": { "type": "string", "enum": ["pt", "in", "mm", "cm", "m", "ft"], "default": "mm" },
+                            "calibration": {
+                                    "type": "object",
+                                    "properties": {
+                                            "p1": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] },
+                                            "p2": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] },
+                                            "known_value": { "type": "number" },
+                                            "unit": { "type": "string", "enum": ["pt", "in", "mm", "cm", "m", "ft"] }
+                                    }
+                            }
+                    },
+                    "required": ["input", "output", "points"]
             }
     },
     {
@@ -2513,6 +2573,88 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
             let hits = search_local_index(&index, &query, limit).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": to_pretty_json(&hits)? }]))
         }
+        "pdf_measure" | "pdf_annotate_measurement" => {
+            let is_write = name == "pdf_annotate_measurement";
+            let input = if is_write {
+                policy.check_read_path(&get_str("input")?)?
+            } else {
+                policy.check_read_path(&get_str("path")?)?
+            };
+            let page = args.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let kind_str = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("distance");
+            let kind = MeasurementKind::from_name(kind_str).ok_or_else(|| {
+                format!(
+                    "Unknown measurement kind '{kind_str}'. Expected: distance, perimeter, or area"
+                )
+            })?;
+            let unit_str = args.get("unit").and_then(Value::as_str).unwrap_or("mm");
+            let unit = MeasurementUnit::from_name(unit_str).ok_or_else(|| {
+                format!("Unknown unit '{unit_str}'. Expected: pt, in, mm, cm, m, or ft")
+            })?;
+            let parse_obj_pt = |v: &Value| -> Result<NormPoint, String> {
+                let x = v
+                    .get("x")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "Point missing numeric 'x'".to_string())?
+                    as f32;
+                let y = v
+                    .get("y")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "Point missing numeric 'y'".to_string())?
+                    as f32;
+                Ok(NormPoint { x, y })
+            };
+            let pts: Vec<NormPoint> = args
+                .get("points")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "Missing array argument 'points'".to_string())?
+                .iter()
+                .map(parse_obj_pt)
+                .collect::<Result<_, _>>()?;
+            let cal = if let Some(cobj) = args.get("calibration").and_then(Value::as_object) {
+                let p1 = cobj
+                    .get("p1")
+                    .ok_or_else(|| "Calibration missing 'p1'".to_string())
+                    .and_then(parse_obj_pt)?;
+                let p2 = cobj
+                    .get("p2")
+                    .ok_or_else(|| "Calibration missing 'p2'".to_string())
+                    .and_then(parse_obj_pt)?;
+                let known = cobj
+                    .get("known_value")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "Calibration missing numeric 'known_value'".to_string())?;
+                let cunit = match cobj.get("unit").and_then(Value::as_str) {
+                    Some(u) => MeasurementUnit::from_name(u)
+                        .ok_or_else(|| format!("Unknown calibration unit '{u}'"))?,
+                    None => unit,
+                };
+                let meta = inspect_pdf(&input).map_err(|e| e.to_string())?;
+                let info = meta
+                    .pages
+                    .iter()
+                    .find(|p| p.page_number == page)
+                    .ok_or_else(|| format!("Page {page} out of range"))?;
+                Some(
+                    calibrate_scale(info.width_pt, info.height_pt, p1, p2, known, cunit)
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+            let res = if is_write {
+                let output = policy.check_write_file(&get_str("output")?)?;
+                annotate_measurement(&input, page, kind, &pts, unit, cal.as_ref(), &output)
+                    .map_err(|e| e.to_string())?
+            } else {
+                measure_on_page(&input, page, kind, &pts, unit, cal.as_ref())
+                    .map_err(|e| e.to_string())?
+            };
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&res)? }]))
+        }
         "pdf_search" => {
             let path = policy.check_read_path(&get_str("path")?)?;
             let hits = search_text(&path, &get_str("query")?).map_err(|e| e.to_string())?;
@@ -2600,7 +2742,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names.len(), 56);
+        assert_eq!(names.len(), 58);
         for expected in [
             "pdf_word_to_pdf",
             "pdf_template",
@@ -2615,6 +2757,8 @@ mod tests {
             "pdf_validate_pdfa",
             "pdf_index_build",
             "pdf_index_search",
+            "pdf_measure",
+            "pdf_annotate_measurement",
             "pdf_add_bookmark",
             "pdf_delete_bookmark",
             "pdf_protect",
@@ -2655,6 +2799,7 @@ mod tests {
         assert!(dispatch_tool("pdf_resize_pages", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_export_tables", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_index_build", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_annotate_measurement", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_add_bookmark", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_delete_bookmark", &json!({}), &ro).is_err());
         assert!(

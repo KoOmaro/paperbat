@@ -11,6 +11,7 @@ pub mod forms_bookmarks;
 pub mod inspect;
 pub mod layout;
 mod load;
+pub mod measure;
 pub mod ocr;
 pub mod ocr_ppocr;
 pub mod organize;
@@ -132,6 +133,10 @@ pub use forms_bookmarks::{
 pub use inspect::{
     PageInfo, PdfMetadata, SearchHighlight, SearchHit, SearchMatch, extract_text, inspect_pdf,
     inspect_pdf_unlocked, requires_password, search_text, unlock_pdf,
+};
+pub use measure::{
+    MeasurementCalibration, MeasurementKind, MeasurementResult, MeasurementUnit,
+    annotate_measurement, calibrate_scale, measure_on_page, measure_points,
 };
 #[cfg(feature = "ocr")]
 pub use ocr::OcrsEngine;

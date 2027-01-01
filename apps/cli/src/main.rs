@@ -5,23 +5,25 @@ mod mcp;
 use clap::{Parser, Subcommand, ValueEnum};
 use pdf_core::{
     CertSignOptions, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
-    HeaderFooterConfig, ImageExportFormat, NewFormField, NewIdentity, NormalizedRect,
-    PageSizePreset, PageTransform, PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset,
-    RgbColor, SignatureExtractOptions, SigningIdentity, SigningTime, TemplateKind, TextEditStyle,
-    add_bookmark, add_form_field, add_header_footer_bates, add_highlight_rect, add_redact_rect,
-    add_stamp, add_sticky_note, add_text_annotation, add_watermark, build_or_update_search_index,
-    burst_pdf, compare_pdfs, compare_pdfs_all_pages, compress_pdf, create_identity_pkcs12,
-    create_sample_pdf, create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf,
-    edit_text_block_styled, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx,
-    export_to_docx, export_to_html, export_to_markdown, extract_signature_image, extract_tables,
-    extract_text, fill_form_fields, find_and_replace_text, flatten_pdf, images_to_pdf,
-    insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_page_elements,
-    inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields, merge_pdfs,
-    ocr_pdf_with_options, ocr_status_with_models_dir, parse_page_ranges,
-    preflight_audit_with_profile, protect_pdf_with_permissions, redact_text_patterns,
-    reorder_and_transform, resize_pages, rotate_pages, sanitize_pdf_deep, search_local_index,
-    search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
-    stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa, write_identity_file,
+    HeaderFooterConfig, ImageExportFormat, MeasurementKind, MeasurementUnit, NewFormField,
+    NewIdentity, NormPoint, NormalizedRect, PageSizePreset, PageTransform, PdfALevel,
+    PreflightProfile, ProtectPermissions, RedactPreset, RgbColor, SignatureExtractOptions,
+    SigningIdentity, SigningTime, TemplateKind, TextEditStyle, add_bookmark, add_form_field,
+    add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note,
+    add_text_annotation, add_watermark, annotate_measurement, build_or_update_search_index,
+    burst_pdf, calibrate_scale, compare_pdfs, compare_pdfs_all_pages, compress_pdf,
+    create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized, crop_pages,
+    delete_bookmark, docx_to_pdf, edit_text_block_styled, export_pages_to_images,
+    export_tables_to_csv, export_tables_to_xlsx, export_to_docx, export_to_html,
+    export_to_markdown, extract_signature_image, extract_tables, extract_text, fill_form_fields,
+    find_and_replace_text, flatten_pdf, images_to_pdf, insert_blank_page, insert_file_pages_after,
+    insert_image_on_page, inspect_page_elements, inspect_pdf, inspect_signatures, list_bookmarks,
+    list_form_fields, measure_on_page, merge_pdfs, ocr_pdf_with_options,
+    ocr_status_with_models_dir, parse_page_ranges, preflight_audit_with_profile,
+    protect_pdf_with_permissions, redact_text_patterns, reorder_and_transform, resize_pages,
+    rotate_pages, sanitize_pdf_deep, search_local_index, search_text, sign_pdf_with_certificate,
+    split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
+    validate_pdfa, write_identity_file,
 };
 use pdf_core::{DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrRunOptions, RECOGNITION_MODEL_FILE};
 use std::collections::HashMap;
@@ -555,6 +557,38 @@ enum Commands {
         query: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure distance, perimeter, or area on a page (optionally calibrated and drawn onto output PDF)
+    Measure {
+        input: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// Measurement kind: distance, perimeter, or area
+        #[arg(long, default_value = "distance")]
+        kind: String,
+        /// Semicolon-separated normalized points "x1,y1;x2,y2;..."
+        #[arg(long)]
+        points: String,
+        /// Unit: pt, in, mm, cm, m, or ft
+        #[arg(long, default_value = "mm")]
+        unit: String,
+        /// Optional calibration reference start point "x,y"
+        #[arg(long)]
+        cal_p1: Option<String>,
+        /// Optional calibration reference end point "x,y"
+        #[arg(long)]
+        cal_p2: Option<String>,
+        /// Known real-world length of the calibration segment
+        #[arg(long)]
+        cal_value: Option<f64>,
+        /// Unit for cal_value (defaults to --unit)
+        #[arg(long)]
+        cal_unit: Option<String>,
+        /// Optional output PDF to draw the measurement line and label onto
+        #[arg(short, long)]
+        output: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -1762,6 +1796,83 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         h.path, h.page_number, h.score, h.snippet
                     );
                 }
+            }
+        }
+        Commands::Measure {
+            input,
+            page,
+            kind,
+            points,
+            unit,
+            cal_p1,
+            cal_p2,
+            cal_value,
+            cal_unit,
+            output,
+            json,
+        } => {
+            let parse_pt = |s: &str| -> Result<NormPoint, Box<dyn std::error::Error>> {
+                let (xs, ys) = s
+                    .trim()
+                    .split_once(',')
+                    .ok_or_else(|| format!("Invalid point '{s}', expected x,y"))?;
+                Ok(NormPoint {
+                    x: xs.trim().parse()?,
+                    y: ys.trim().parse()?,
+                })
+            };
+            let parsed_pts: Vec<NormPoint> = points
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(parse_pt)
+                .collect::<Result<_, _>>()?;
+            let mkind = MeasurementKind::from_name(&kind).ok_or_else(|| {
+                format!("Unknown measurement kind '{kind}'. Expected: distance, perimeter, or area")
+            })?;
+            let munit = MeasurementUnit::from_name(&unit).ok_or_else(|| {
+                format!("Unknown unit '{unit}'. Expected: pt, in, mm, cm, m, or ft")
+            })?;
+            let cal = match (cal_p1, cal_p2, cal_value) {
+                (Some(p1s), Some(p2s), Some(val)) => {
+                    let meta = inspect_pdf(&input)?;
+                    let info = meta
+                        .pages
+                        .iter()
+                        .find(|p| p.page_number == page)
+                        .ok_or_else(|| format!("Page {page} out of range"))?;
+                    let cunit = match cal_unit.as_deref() {
+                        Some(u) => MeasurementUnit::from_name(u)
+                            .ok_or_else(|| format!("Unknown calibration unit '{u}'"))?,
+                        None => munit,
+                    };
+                    Some(calibrate_scale(
+                        info.width_pt,
+                        info.height_pt,
+                        parse_pt(&p1s)?,
+                        parse_pt(&p2s)?,
+                        val,
+                        cunit,
+                    )?)
+                }
+                _ => None,
+            };
+            let res = match output {
+                Some(out_path) => annotate_measurement(
+                    &input,
+                    page,
+                    mkind,
+                    &parsed_pts,
+                    munit,
+                    cal.as_ref(),
+                    &out_path,
+                )?,
+                None => measure_on_page(&input, page, mkind, &parsed_pts, munit, cal.as_ref())?,
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("{} (page {page})", res.formatted);
             }
         }
 
