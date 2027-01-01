@@ -15,7 +15,7 @@ use crate::tauri_api::{
     format_bytes, hex_to_rgb, rgb_to_hex,
 };
 use crate::tool_registry::HomePrefs;
-use crate::types::{OpenTab, OrganizeGridItem, StatusKind};
+use crate::types::{AppliedEdit, AppliedSignature, OpenTab, OrganizeGridItem, StatusKind};
 use leptos::prelude::*;
 use std::collections::HashMap;
 use wasm_bindgen::{JsCast, JsValue};
@@ -1590,9 +1590,10 @@ fn remember_page_index(original_path: &str, index: usize) {
 pub fn DocumentStudio(
     tab: Signal<OpenTab>,
     home_prefs: ReadSignal<HomePrefs>,
-    on_apply_edit: Callback<(String, String)>,
+    on_apply_edit: Callback<AppliedEdit>,
     /// A signed revision (working file) and where the user saved it, if they did.
-    on_signed: Callback<(String, Option<String>)>,
+    on_signed: Callback<AppliedSignature>,
+    on_pending_order: Callback<(String, Option<Vec<PageTransform>>)>,
     on_undo: Callback<()>,
     on_redo: Callback<()>,
     on_save: Callback<()>,
@@ -1602,7 +1603,21 @@ pub fn DocumentStudio(
 ) -> impl IntoView {
     let i18n = use_i18n();
     let initial_tab = tab.get_untracked();
-    let initial_pages = build_page_items(&initial_tab);
+    let (initial_pages, initial_dirty_order) =
+        if let Some(pending) = &initial_tab.pending_page_transforms {
+            let rebuilt = pending
+                .iter()
+                .enumerate()
+                .map(|(i, p)| OrganizeGridItem {
+                    id: format!("{}-pending-{i}", initial_tab.id),
+                    source_page: p.source_page,
+                    rotate_delta: p.rotate_delta,
+                })
+                .collect();
+            (rebuilt, true)
+        } else {
+            (build_page_items(&initial_tab), false)
+        };
     let initial_split = format!("1-{}", initial_tab.meta.page_count.clamp(1, 2));
     // Reopen the document on the page it was last viewed on.
     let initial_page_index = restored_page_index(
@@ -1661,7 +1676,7 @@ pub fn DocumentStudio(
 
     // Pages & render state
     let (pages, set_pages) = signal::<Vec<OrganizeGridItem>>(initial_pages);
-    let (dirty_order, set_dirty_order) = signal(false);
+    let (dirty_order, set_dirty_order) = signal(initial_dirty_order);
     let (active_index, set_active_index) = signal::<usize>(initial_page_index);
     let init_home_prefs = crate::tool_registry::load_home_prefs();
     let init_zoom = match init_home_prefs.default_zoom_mode.as_str() {
@@ -1993,7 +2008,7 @@ pub fn DocumentStudio(
     };
 
     let handle_run_ocr = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let total = pages.with_untracked(Vec::len).max(1) as u32;
         let cur = pages
             .with_untracked(|list| {
@@ -2045,10 +2060,14 @@ pub fn DocumentStudio(
                         let pages_n = res.pages_processed;
                         set_extracted_text.try_set(Some(res.text));
                         set_right_tab.try_set(Some(RightDrawerTab::Text));
-                        on_apply_edit.run((
-                            out,
-                            format!("OCR ({engine}): {words} word(s) across {pages_n} page(s)"),
-                        ));
+                        on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: format!(
+                                "OCR ({engine}): {words} word(s) across {pages_n} page(s)"
+                            ),
+                        });
                     }
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
@@ -2140,7 +2159,7 @@ pub fn DocumentStudio(
         if next_text == annot.contents {
             return;
         }
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = annot.page;
         let annot_index = annot.annot_index;
         set_busy.set(true);
@@ -2156,8 +2175,12 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit
-                        .run((out, i18n.t("studio.comments.updated", "Updated comment"))),
+                    Ok(()) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.t("studio.comments.updated", "Updated comment"),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -2167,7 +2190,7 @@ pub fn DocumentStudio(
     };
 
     let toggle_comment_done = move |annot: DocumentAnnotation| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = annot.page;
         let annot_index = annot.annot_index;
         let next_done = !annot.done;
@@ -2184,14 +2207,16 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit.run((
-                        out,
-                        if next_done {
+                    Ok(()) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: if next_done {
                             i18n.t("studio.comments.marked_done", "Marked comment done")
                         } else {
                             i18n.t("studio.comments.reopened", "Reopened comment")
                         },
-                    )),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -2201,7 +2226,7 @@ pub fn DocumentStudio(
     };
 
     let delete_annot_item = move |annot: DocumentAnnotation| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = annot.page;
         let annot_index = annot.annot_index;
         let id = annot.id.clone();
@@ -2220,7 +2245,12 @@ pub fn DocumentStudio(
                             if focused_annot_id.get_untracked().as_deref() == Some(id.as_str()) {
                                 set_focused_annot_id.try_set(None);
                             }
-                            on_apply_edit.run((out, deleted_msg));
+                            on_apply_edit.run(AppliedEdit {
+                                tab_id: src_tab_id,
+                                source_path: path,
+                                new_path: out,
+                                label: deleted_msg,
+                            });
                         }
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
@@ -2636,7 +2666,7 @@ pub fn DocumentStudio(
         };
         set_marker_hex.set(hex);
         dismiss_text_selection();
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
@@ -2658,7 +2688,12 @@ pub fn DocumentStudio(
                         }
                         _ => i18n.t("studio.text_highlight.applied", "Highlighted selected text"),
                     };
-                    on_apply_edit.run((out, msg));
+                    on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: msg,
+                    });
                 }
                 Err(err) => on_status.run((StatusKind::Err, err)),
             }
@@ -2772,11 +2807,24 @@ pub fn DocumentStudio(
         if tab_changed || path != last_file_path.get_value() {
             last_tab_id.set_value(current.id.clone());
             last_file_path.set_value(path);
-            let new_pages = build_page_items(&current);
+            let (new_pages, has_pending) = if let Some(pending) = &current.pending_page_transforms {
+                let rebuilt = pending
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| OrganizeGridItem {
+                        id: format!("{}-pending-{i}", current.id),
+                        source_page: p.source_page,
+                        rotate_delta: p.rotate_delta,
+                    })
+                    .collect();
+                (rebuilt, true)
+            } else {
+                (build_page_items(&current), false)
+            };
             let new_page_len = new_pages.len();
             let page_count = current.meta.page_count;
             set_pages.set(new_pages);
-            set_dirty_order.set(false);
+            set_dirty_order.set(has_pending);
             set_search_hits.set(Vec::new());
             if tab_changed {
                 pending_zoom_anchor.set_value(None);
@@ -2900,6 +2948,7 @@ pub fn DocumentStudio(
                         });
                     }
                     StudioToolId::InsertBlank => {
+                        let src_tab_id = current.id.clone();
                         let path = current.meta.file_path.clone();
                         let after = current_source_page.get_untracked();
                         set_busy.set(true);
@@ -2907,14 +2956,16 @@ pub fn DocumentStudio(
                             match tauri_api::create_temp_output("blank").await {
                                 Ok(out) => {
                                     match tauri_api::insert_blank_page(&path, after, &out).await {
-                                        Ok(_) => on_apply_edit.run((
-                                            out,
-                                            i18n.tf(
+                                        Ok(_) => on_apply_edit.run(AppliedEdit {
+                                            tab_id: src_tab_id,
+                                            source_path: path,
+                                            new_path: out,
+                                            label: i18n.tf(
                                                 "studio.status.blank_inserted",
                                                 "Inserted blank A4 page after page {page}",
                                                 &[("page", &after.to_string())],
                                             ),
-                                        )),
+                                        }),
                                         Err(err) => on_status.run((StatusKind::Err, err)),
                                     }
                                 }
@@ -2928,6 +2979,7 @@ pub fn DocumentStudio(
                         set_insert_dialog_open.set(true);
                     }
                     StudioToolId::ScanPage => {
+                        let src_tab_id = current.id.clone();
                         let path = current.meta.file_path.clone();
                         let after = current_source_page.get_untracked();
                         set_busy.set(true);
@@ -2939,9 +2991,11 @@ pub fn DocumentStudio(
                             match tauri_api::create_temp_output("scan_insert").await {
                                 Ok(out) => {
                                     match tauri_api::scan_insert_page(&path, after, &out).await {
-                                        Ok(count) => on_apply_edit.run((
-                                            out,
-                                            i18n.tf(
+                                        Ok(count) => on_apply_edit.run(AppliedEdit {
+                                            tab_id: src_tab_id,
+                                            source_path: path,
+                                            new_path: out,
+                                            label: i18n.tf(
                                                 "studio.status.scan_inserted",
                                                 "Scanned and inserted {count} page(s) after page {page}",
                                                 &[
@@ -2949,7 +3003,7 @@ pub fn DocumentStudio(
                                                     ("page", &after.to_string()),
                                                 ],
                                             ),
-                                        )),
+                                        }),
                                         Err(err) => {
                                             on_status.run(tauri_api::format_scan_error(&i18n, &err))
                                         }
@@ -3030,18 +3084,21 @@ pub fn DocumentStudio(
                         });
                     }
                     StudioToolId::Sanitize => {
+                        let src_tab_id = current.id.clone();
                         let path = current.meta.file_path.clone();
                         set_busy.set(true);
                         wasm_bindgen_futures::spawn_local(async move {
                             match tauri_api::create_temp_output("sanitize").await {
                                 Ok(out) => match tauri_api::sanitize_metadata(&path, &out).await {
-                                    Ok(_) => on_apply_edit.run((
-                                        out,
-                                        i18n.t(
+                                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                                        tab_id: src_tab_id,
+                                        source_path: path,
+                                        new_path: out,
+                                        label: i18n.t(
                                             "studio.status.sanitized",
                                             "Sanitized hidden metadata",
                                         ),
-                                    )),
+                                    }),
                                     Err(err) => on_status.run((StatusKind::Err, err)),
                                 },
                                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -4134,7 +4191,7 @@ pub fn DocumentStudio(
         }
     };
     let apply_object_transform = move |page, selection: ObjectSelection, rect, duplicate| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("edit-object").await {
@@ -4149,9 +4206,11 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit.run((
-                        out,
-                        if duplicate {
+                    Ok(()) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: if duplicate {
                             i18n.t(
                                 "studio.status.duplicated_object",
                                 "Duplicated editable object",
@@ -4162,7 +4221,7 @@ pub fn DocumentStudio(
                                 "Repositioned editable object",
                             )
                         },
-                    )),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -4784,8 +4843,24 @@ pub fn DocumentStudio(
         });
     };
 
+    // Keep the owning tab's pending page transforms synced without reading `tab.get()`.
+    Effect::new(move |_| {
+        let is_dirty = dirty_order.get();
+        let list = pages.get();
+        let cur_id = last_tab_id.get_value();
+        let next = is_dirty.then(|| {
+            list.into_iter()
+                .map(|p| PageTransform {
+                    source_page: p.source_page,
+                    rotate_delta: p.rotate_delta,
+                })
+                .collect()
+        });
+        on_pending_order.run((cur_id, next));
+    });
+
     let handle_save_organized_live = move || {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let transforms: Vec<PageTransform> = pages.with_untracked(|list| {
             list.iter()
                 .map(|p| PageTransform {
@@ -4800,14 +4875,19 @@ pub fn DocumentStudio(
             match tauri_api::create_temp_output("organize").await {
                 Ok(out) => match tauri_api::save_organized(&path, &transforms, &out).await {
                     Ok(_) => {
-                        on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        if last_tab_id.get_value() == src_tab_id {
+                            set_dirty_order.try_set(false);
+                        }
+                        on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.organized",
                                 "Applied page organization ({count} pages)",
                                 &[("count", &total.to_string())],
                             ),
-                        ));
+                        });
                         set_organize_grid_open.try_set(false);
                     }
                     Err(err) => on_status.run((StatusKind::Err, err)),
@@ -4819,20 +4899,22 @@ pub fn DocumentStudio(
     };
 
     let handle_insert_blank_page = move |after_page_1_based: u32| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("blank").await {
                 Ok(out) => {
                     match tauri_api::insert_blank_page(&path, after_page_1_based, &out).await {
-                        Ok(_) => on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        Ok(_) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.blank_inserted",
                                 "Inserted blank A4 page after page {page}",
                                 &[("page", &after_page_1_based.to_string())],
                             ),
-                        )),
+                        }),
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
                 }
@@ -4848,7 +4930,7 @@ pub fn DocumentStudio(
     };
 
     let handle_scan_insert_page = move |after_page_1_based: u32| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         set_busy.set(true);
         on_status.run((
             StatusKind::Idle,
@@ -4858,9 +4940,11 @@ pub fn DocumentStudio(
             match tauri_api::create_temp_output("scan_insert").await {
                 Ok(out) => {
                     match tauri_api::scan_insert_page(&path, after_page_1_based, &out).await {
-                        Ok(count) => on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        Ok(count) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.scan_inserted",
                                 "Scanned and inserted {count} page(s) after page {page}",
                                 &[
@@ -4868,7 +4952,7 @@ pub fn DocumentStudio(
                                     ("page", &after_page_1_based.to_string()),
                                 ],
                             ),
-                        )),
+                        }),
                         Err(err) => on_status.run(tauri_api::format_scan_error(&i18n, &err)),
                     }
                 }
@@ -5028,26 +5112,28 @@ pub fn DocumentStudio(
     };
 
     let handle_merge = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         wasm_bindgen_futures::spawn_local(async move {
             let picked = tauri_api::pick_multiple_pdfs().await;
             if picked.is_empty() {
                 return;
             }
             set_busy.try_set(true);
-            let mut inputs = vec![path];
+            let mut inputs = vec![path.clone()];
             inputs.extend(picked);
             let total = inputs.len();
             match tauri_api::create_temp_output("merge").await {
                 Ok(out) => match tauri_api::merge_pdfs(&inputs, &out).await {
-                    Ok(_) => on_apply_edit.run((
-                        out,
-                        i18n.tf(
+                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.tf(
                             "studio.status.combined",
                             "Combined {count} PDFs",
                             &[("count", &total.to_string())],
                         ),
-                    )),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5139,7 +5225,7 @@ pub fn DocumentStudio(
     };
 
     let handle_save_bookmarks = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let max_page = tab.with_untracked(|t| t.meta.page_count.max(1));
         let mut cleaned: Vec<BookmarkItem> = bookmark_draft
             .get_untracked()
@@ -5162,14 +5248,16 @@ pub fn DocumentStudio(
                     Ok(count) => {
                         set_bookmark_editing.try_set(false);
                         set_bookmarks.try_set(Some(cleaned));
-                        on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.saved_bookmarks",
                                 "Saved {count} bookmark(s)",
                                 &[("count", &count.to_string())],
                             ),
-                        ));
+                        });
                     }
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
@@ -5200,7 +5288,7 @@ pub fn DocumentStudio(
         if presets.is_empty() && custom_terms.is_empty() {
             return;
         }
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let case_sensitive = redact_case_sensitive.get_untracked();
         let pages_opt = if redact_current_page_only.get_untracked() {
             Some(vec![current_source_page.get_untracked()])
@@ -5234,9 +5322,11 @@ pub fn DocumentStudio(
                                     ),
                                 ));
                             } else {
-                                on_apply_edit.run((
-                                    out,
-                                    i18n.tf(
+                                on_apply_edit.run(AppliedEdit {
+                                    tab_id: src_tab_id,
+                                    source_path: path,
+                                    new_path: out,
+                                    label: i18n.tf(
                                         "studio.status.redacted_patterns",
                                         "Redacted {count} match(es) across {pages} page(s)",
                                         &[
@@ -5244,7 +5334,7 @@ pub fn DocumentStudio(
                                             ("pages", &pages_affected.to_string()),
                                         ],
                                     ),
-                                ));
+                                });
                             }
                         }
                         Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5257,16 +5347,18 @@ pub fn DocumentStudio(
     };
 
     let handle_save_forms = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let values = form_draft.get_untracked();
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("forms").await {
                 Ok(out) => match tauri_api::fill_form_fields(&path, &values, &out).await {
-                    Ok(_) => on_apply_edit.run((
-                        out,
-                        i18n.t("studio.status.filled_forms", "Filled PDF form fields"),
-                    )),
+                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.t("studio.status.filled_forms", "Filled PDF form fields"),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5283,7 +5375,7 @@ pub fn DocumentStudio(
         set_selected_text_block.set(None);
         set_edit_block_pos_override.set(None);
         set_popover_offset.set((0.0, 0.0));
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         let new_text = if delete_block {
             String::new()
@@ -5376,7 +5468,12 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit.run((out, label.clone())),
+                    Ok(()) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: label.clone(),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5391,20 +5488,22 @@ pub fn DocumentStudio(
             return;
         }
         let replace = replace_text_val.get_untracked();
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("fnr").await {
                 Ok(out) => {
                     match tauri_api::find_replace_text(&path, &find, &replace, None, &out).await {
-                        Ok(count) => on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        Ok(count) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.replaced",
                                 "Replaced {count} occurrence(s) in place",
                                 &[("count", &count.to_string())],
                             ),
-                        )),
+                        }),
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
                 }
@@ -5418,7 +5517,7 @@ pub fn DocumentStudio(
         let Some(target) = selected_image_block.get_untracked() else {
             return;
         };
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         wasm_bindgen_futures::spawn_local(async move {
             let Some(img_path) = tauri_api::pick_single_image().await else {
@@ -5437,14 +5536,16 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit.run((
-                        out,
-                        i18n.tf(
+                    Ok(()) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.tf(
                             "studio.status.replaced_image",
                             "Replaced embedded image ({name})",
                             &[("name", &target.xobject_name)],
                         ),
-                    )),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5458,7 +5559,7 @@ pub fn DocumentStudio(
             return;
         };
         set_selected_image_block.set(None);
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
@@ -5467,14 +5568,16 @@ pub fn DocumentStudio(
                     match tauri_api::rotate_pdf_image(&path, page, target.op_index, degrees, &out)
                         .await
                     {
-                        Ok(()) => on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        Ok(()) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.rotated_image",
                                 "Rotated embedded image ({name})",
                                 &[("name", &target.xobject_name)],
                             ),
-                        )),
+                        }),
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
                 }
@@ -5491,21 +5594,23 @@ pub fn DocumentStudio(
         set_selected_image_block.set(None);
         set_selected_object.set(None);
         set_object_drag.set(None);
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("delete-img").await {
                 Ok(out) => {
                     match tauri_api::delete_pdf_image(&path, page, target.op_index, &out).await {
-                        Ok(()) => on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        Ok(()) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.deleted_image",
                                 "Deleted embedded image ({name})",
                                 &[("name", &target.xobject_name)],
                             ),
-                        )),
+                        }),
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
                 }
@@ -5517,7 +5622,7 @@ pub fn DocumentStudio(
 
     let handle_apply_interactive = move |_| {
         let mode = quick_mode.get_untracked();
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         let rect = overlay_rect.get_untracked();
         let sig = pending_sig.get_untracked();
@@ -5659,14 +5764,16 @@ pub fn DocumentStudio(
                     };
                     match res {
                         Ok(()) => {
-                            on_apply_edit.run((
-                                out,
-                                i18n.tf(
+                            on_apply_edit.run(AppliedEdit {
+                                tab_id: src_tab_id,
+                                source_path: path,
+                                new_path: out,
+                                label: i18n.tf(
                                     "studio.status.applied",
                                     "Applied {mode}",
                                     &[("mode", mode.label())],
                                 ),
-                            ));
+                            });
                             set_pending_sig.try_set(None);
                             set_pending_sig_aspect.try_set(None);
                             set_pending_insert_image.try_set(None);
@@ -5693,8 +5800,13 @@ pub fn DocumentStudio(
     };
 
     let handle_cert_sign = move |choice: CertSignChoice| {
-        let (path, original) =
-            tab.with_untracked(|t| (t.meta.file_path.clone(), t.original_path.clone()));
+        let (src_tab_id, path, original) = tab.with_untracked(|t| {
+            (
+                t.id.clone(),
+                t.meta.file_path.clone(),
+                t.original_path.clone(),
+            )
+        });
         let field_name = cert_field.get_untracked();
         let request = tauri_api::CertSignRequest {
             page: current_source_page.get_untracked(),
@@ -5734,7 +5846,12 @@ pub fn DocumentStudio(
                     cert_modal_open.try_set(false);
                     set_quick_mode.try_set(QuickMode::Select);
                     let dest = tauri_api::pick_save_pdf(&signed_copy_path(&original)).await;
-                    on_signed.run((out, dest));
+                    on_signed.run(AppliedSignature {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        dest,
+                    });
                     set_right_tab.try_set(Some(RightDrawerTab::Signatures));
                 }
                 Err(err) => {
@@ -5745,15 +5862,17 @@ pub fn DocumentStudio(
     };
 
     let handle_sanitize = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("sanitize").await {
                 Ok(out) => match tauri_api::sanitize_metadata(&path, &out).await {
-                    Ok(_) => on_apply_edit.run((
-                        out,
-                        i18n.t("studio.status.sanitized", "Sanitized hidden metadata"),
-                    )),
+                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.t("studio.status.sanitized", "Sanitized hidden metadata"),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5763,7 +5882,7 @@ pub fn DocumentStudio(
     };
 
     let handle_crop = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let pct = crop_margin_pct.get_untracked();
         let frac = pct as f32 / 100.0;
         set_busy.set(true);
@@ -5781,14 +5900,16 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(_) => on_apply_edit.run((
-                        out,
-                        i18n.tf(
+                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.tf(
                             "studio.status.cropped",
                             "Cropped margins by {pct}%",
                             &[("pct", &pct.to_string())],
                         ),
-                    )),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5798,7 +5919,7 @@ pub fn DocumentStudio(
     };
 
     let handle_bates = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let hdr = header_text.get_untracked();
         let ftr = footer_text.get_untracked();
         let bates = bates_prefix.get_untracked();
@@ -5814,13 +5935,15 @@ pub fn DocumentStudio(
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("bates").await {
                 Ok(out) => match tauri_api::add_header_footer_bates(&path, &cfg, &out).await {
-                    Ok(_) => on_apply_edit.run((
-                        out,
-                        i18n.t(
+                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.t(
                             "studio.status.bates",
                             "Applied headers, footers & Bates numbering",
                         ),
-                    )),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5830,7 +5953,7 @@ pub fn DocumentStudio(
     };
 
     let handle_watermark = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let text = watermark_text.get_untracked();
         let opacity = watermark_opacity.get_untracked();
         set_busy.set(true);
@@ -5838,10 +5961,13 @@ pub fn DocumentStudio(
             match tauri_api::create_temp_output("watermark").await {
                 Ok(out) => {
                     match tauri_api::add_watermark(&path, &text, opacity, 56.0, &out).await {
-                        Ok(_) => on_apply_edit.run((
-                            out,
-                            i18n.t("studio.status.watermarked", "Added watermark to all pages"),
-                        )),
+                        Ok(_) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n
+                                .t("studio.status.watermarked", "Added watermark to all pages"),
+                        }),
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
                 }
@@ -5857,8 +5983,13 @@ pub fn DocumentStudio(
             return;
         }
         let is_protect = active_tool.get_untracked() == Some(StudioToolId::Protect);
-        let (path, file_name) =
-            tab.with_untracked(|t| (t.meta.file_path.clone(), t.meta.file_name.clone()));
+        let (src_tab_id, path, file_name) = tab.with_untracked(|t| {
+            (
+                t.id.clone(),
+                t.meta.file_path.clone(),
+                t.meta.file_name.clone(),
+            )
+        });
         let default_name = if is_protect {
             format!("protected-{file_name}")
         } else {
@@ -5887,14 +6018,16 @@ pub fn DocumentStudio(
             } else {
                 match tauri_api::unlock_pdf(&path, &pw, &out).await {
                     Ok(()) => {
-                        on_apply_edit.run((
-                            out.clone(),
-                            i18n.tf(
+                        on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out.clone(),
+                            label: i18n.tf(
                                 "studio.status.unlocked",
                                 "Removed password -> {out}",
                                 &[("out", &out)],
                             ),
-                        ));
+                        });
                         set_password_input.try_set(String::new());
                     }
                     Err(err) => on_status.run((StatusKind::Err, err)),
@@ -6515,13 +6648,33 @@ pub fn DocumentStudio(
 
                     <button
                         type="button"
-                        class=move || if tab.with(|t| t.dirty) { "btn btn-primary" } else { "btn" }
+                        class=move || {
+                            if dirty_order.get()
+                                || tab.with(|t| {
+                                    t.dirty || t.original_path.contains("paperbat-session-")
+                                })
+                            {
+                                "btn btn-primary"
+                            } else {
+                                "btn"
+                            }
+                        }
                         disabled=move || busy.get()
                         on:click=move |_| on_save.run(())
                         title=move || i18n.t("studio.save_title", "Save to file (Ctrl+S)")
                     >
                         {svg_icon(IC_SAVE, 13, "currentColor")}
-                        " " {move || if tab.with(|t| t.dirty) { i18n.t("studio.save_dirty", "Save*") } else { i18n.t("studio.save", "Save") }}
+                        " " {move || {
+                            if dirty_order.get()
+                                || tab.with(|t| {
+                                    t.dirty || t.original_path.contains("paperbat-session-")
+                                })
+                            {
+                                i18n.t("studio.save_dirty", "Save*")
+                            } else {
+                                i18n.t("studio.save", "Save")
+                            }
+                        }}
                     </button>
                     <button
                         type="button"
@@ -10300,7 +10453,9 @@ pub fn DocumentStudio(
                                         class="btn btn-primary"
                                         disabled=move || busy.get()
                                         on:click=move |_| {
-                                            let path = tab.with_untracked(|t| t.meta.file_path.clone());
+                                            let (src_tab_id, path) = tab.with_untracked(|t| {
+                                                (t.id.clone(), t.meta.file_path.clone())
+                                            });
                                             let t_val = meta_title.get_untracked();
                                             let a_val = meta_author.get_untracked();
                                             let s_val = meta_subject.get_untracked();
@@ -10319,10 +10474,12 @@ pub fn DocumentStudio(
                                                         )
                                                         .await
                                                         {
-                                                            Ok(()) => on_apply_edit.run((
-                                                                out,
-                                                                i18n.t("studio.status.props_updated", "Updated Document Properties"),
-                                                            )),
+                                                            Ok(()) => on_apply_edit.run(AppliedEdit {
+                                                                tab_id: src_tab_id,
+                                                                source_path: path,
+                                                                new_path: out,
+                                                                label: i18n.t("studio.status.props_updated", "Updated Document Properties"),
+                                                            }),
                                                             Err(err) => on_status.run((StatusKind::Err, err)),
                                                         }
                                                     }
@@ -10636,21 +10793,26 @@ pub fn DocumentStudio(
             // Insert Pages from Files dialog (above the organize grid)
             <Show when=move || insert_dialog_open.get()>
                 <InsertPagesDialog
+                    base_tab_id=Signal::derive(move || tab.with(|t| t.id.clone()))
                     base_path=Signal::derive(move || tab.with(|t| t.meta.file_path.clone()))
                     total_pages=Signal::derive(move || tab.with(|t| t.meta.page_count))
                     initial_after_page=insert_initial_after.get_untracked()
                     busy_mirror=insert_dialog_busy
-                    on_done=Callback::new(move |(out, count): (String, u32)| {
-                        set_insert_dialog_open.set(false);
-                        on_apply_edit.run((
-                            out,
-                            i18n.tf(
-                                "org.insert_status_done",
-                                "Inserted {count} page(s)",
-                                &[("count", &count.to_string())],
-                            ),
-                        ));
-                    })
+                    on_done=Callback::new(
+                        move |(src_tab_id, src_path, out, count): (String, String, String, u32)| {
+                            set_insert_dialog_open.set(false);
+                            on_apply_edit.run(AppliedEdit {
+                                tab_id: src_tab_id,
+                                source_path: src_path,
+                                new_path: out,
+                                label: i18n.tf(
+                                    "org.insert_status_done",
+                                    "Inserted {count} page(s)",
+                                    &[("count", &count.to_string())],
+                                ),
+                            });
+                        },
+                    )
                     on_close=Callback::new(move |_| set_insert_dialog_open.set(false))
                 />
             </Show>
