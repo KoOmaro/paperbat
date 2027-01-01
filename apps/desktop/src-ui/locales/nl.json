@@ -1068,5 +1068,16 @@
   "studio.comments.icon_dot": "Punt",
   "studio.rotate_image_left": "90° linksom draaien",
   "studio.rotate_image_right": "90° rechtsom draaien",
-  "studio.status.rotated_image": "Ingesloten afbeelding gedraaid ({name})"
+  "studio.status.rotated_image": "Ingesloten afbeelding gedraaid ({name})",
+  "studio.arrange_body": "Drag supported text, image or shape boxes to move; select and drag a corner to resize.",
+  "studio.arrange_hint": "Save or close a text edit before arranging objects",
+  "studio.arrange_off": "Arrange objects",
+  "studio.arrange_on": "Arrange objects: on",
+  "studio.bbox_img_move_title": "Drag to move, use the corner to resize ({name})",
+  "studio.bbox_img_unsupported": "Clipped or unsupported image placement; click to select for replacement or deletion",
+  "studio.bbox_shape_arrange": "Drag shape to move; select then drag corner to resize",
+  "studio.bbox_text_arrange": "Drag text to move; select then drag corner to resize",
+  "studio.bbox_text_unsupported": "This text block cannot be moved without altering other content",
+  "studio.status.duplicated_object": "Duplicated editable object",
+  "studio.status.repositioned_object": "Repositioned editable object"
 }

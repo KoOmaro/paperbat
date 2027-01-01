@@ -1823,6 +1823,54 @@ async fn cmd_replace_pdf_image(
 }
 
 #[tauri::command]
+async fn cmd_reposition_pdf_image(
+    input: String,
+    page: u32,
+    op_index: usize,
+    rect: NormalizedRect,
+    output: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        pdf_core::reposition_pdf_image(
+            &PathBuf::from(input),
+            page,
+            op_index,
+            rect,
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_transform_pdf_object(
+    input: String,
+    page: u32,
+    kind: pdf_core::EditableObjectKind,
+    op_index: usize,
+    rect: NormalizedRect,
+    duplicate: bool,
+    output: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        pdf_core::transform_pdf_object(
+            &PathBuf::from(input),
+            page,
+            kind,
+            op_index,
+            rect,
+            duplicate,
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_delete_pdf_image(
     input: String,
     page: u32,
@@ -2186,6 +2234,8 @@ pub fn run() {
             cmd_replace_pdf_image,
             cmd_delete_pdf_image,
             cmd_rotate_pdf_image,
+            cmd_reposition_pdf_image,
+            cmd_transform_pdf_object,
             cmd_docx_to_pdf,
             cmd_create_sample_pdf,
             updater::cmd_check_for_updates,
