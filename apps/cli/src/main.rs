@@ -12,8 +12,8 @@ use pdf_core::{
     add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note,
     add_text_annotation, add_watermark, annotate_measurement, build_or_update_search_index,
     burst_pdf, calibrate_scale, compare_pdfs, compare_pdfs_all_pages, compress_pdf,
-    create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized, crop_pages,
-    delete_bookmark, docx_to_pdf, edit_text_block_styled, export_pages_to_images,
+    convert_to_pdfa, create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized,
+    crop_pages, delete_bookmark, docx_to_pdf, edit_text_block_styled, export_pages_to_images,
     export_tables_to_csv, export_tables_to_xlsx, export_to_docx, export_to_html,
     export_to_markdown, extract_ocr_suspects, extract_signature_image, extract_tables,
     extract_text, fill_form_fields, find_and_replace_text, flatten_pdf, images_to_pdf,
@@ -523,6 +523,23 @@ enum Commands {
         /// PDF/A level: 1b, 2b, or 3b
         #[arg(long, default_value = "1b")]
         level: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prepare/convert a PDF toward PDF/A-1b/2b/3b compliance and report any remaining blockers
+    ConvertPdfa {
+        input: PathBuf,
+        /// Target PDF/A level: 1b, 2b, or 3b
+        #[arg(long, default_value = "1b")]
+        level: String,
+        /// Optional path to a real ICC profile to attach as GTS_PDFA1 OutputIntent
+        #[arg(long)]
+        icc: Option<PathBuf>,
+        /// Optional OutputConditionIdentifier label for the ICC profile
+        #[arg(long)]
+        condition: Option<String>,
+        #[arg(short, long)]
+        output: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -1705,6 +1722,44 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     for warn in &report.warnings {
                         println!("  - [{}] {} ({})", warn.code, warn.message, warn.clause);
                     }
+                }
+            }
+        }
+        Commands::ConvertPdfa {
+            input,
+            level,
+            icc,
+            condition,
+            output,
+            json,
+        } => {
+            let parsed = PdfALevel::from_name(&level)
+                .ok_or_else(|| format!("Unknown PDF/A level '{level}'. Expected: 1b, 2b, or 3b"))?;
+            let icc_bytes = match icc {
+                Some(p) => Some(std::fs::read(p)?),
+                None => None,
+            };
+            let report = convert_to_pdfa(
+                &input,
+                parsed,
+                icc_bytes.as_deref(),
+                condition.as_deref(),
+                &output,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "PDF/A-{level} prep complete -> {} (compliant: {}, PDF {})",
+                    output.display(),
+                    report.compliant,
+                    report.pdf_version
+                );
+                for act in &report.actions_taken {
+                    println!("  + {act}");
+                }
+                for err in &report.remaining_errors {
+                    println!("  ! [{}] {} ({})", err.code, err.message, err.clause);
                 }
             }
         }

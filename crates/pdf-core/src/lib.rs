@@ -123,12 +123,12 @@ pub use export_docs::{
 };
 pub use fonts::{SystemFontFamily, list_system_fonts};
 pub use forms_bookmarks::{
-    BookmarkItem, BookmarkSplitFile, FormFieldInfo, FormFieldKind, NewFormField, PdfAIssue,
-    PdfALevel, PdfAReport, PdfASeverity, PreflightProfile, PreflightReport, add_bookmark,
-    add_form_field, add_form_fields, burst_pdf, delete_bookmark, fill_form_fields, flatten_pdf,
-    insert_blank_page, insert_image_on_page, list_bookmarks, list_form_fields, preflight_audit,
-    preflight_audit_with_profile, read_image_preview_png, set_bookmarks, split_pdf_by_bookmarks,
-    validate_pdfa,
+    BookmarkItem, BookmarkSplitFile, FormFieldInfo, FormFieldKind, NewFormField,
+    PdfAConversionReport, PdfAIssue, PdfALevel, PdfAReport, PdfASeverity, PreflightProfile,
+    PreflightReport, add_bookmark, add_form_field, add_form_fields, burst_pdf, convert_to_pdfa,
+    delete_bookmark, fill_form_fields, flatten_pdf, insert_blank_page, insert_image_on_page,
+    list_bookmarks, list_form_fields, preflight_audit, preflight_audit_with_profile,
+    read_image_preview_png, set_bookmarks, split_pdf_by_bookmarks, validate_pdfa,
 };
 pub use inspect::{
     PageInfo, PdfMetadata, SearchHighlight, SearchHit, SearchMatch, extract_text, inspect_pdf,

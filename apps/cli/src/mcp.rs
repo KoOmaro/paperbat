@@ -7,8 +7,8 @@ use pdf_core::{
     SigningTime, add_bookmark, add_form_field, add_header_footer_bates, add_highlight_rect,
     add_redact_rect, add_stamp, add_sticky_note, add_text_annotation, add_watermark,
     annotate_measurement, build_or_update_search_index, burst_pdf, calibrate_scale, compare_pdfs,
-    compare_pdfs_all_pages, compress_pdf, create_template_pdf_localized, crop_pages,
-    delete_bookmark, docx_to_pdf, export_pages_to_images, export_tables_to_csv,
+    compare_pdfs_all_pages, compress_pdf, convert_to_pdfa, create_template_pdf_localized,
+    crop_pages, delete_bookmark, docx_to_pdf, export_pages_to_images, export_tables_to_csv,
     export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown,
     extract_ocr_suspects, extract_signature_image, extract_tables, extract_text, fill_form_fields,
     flatten_pdf, images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page,
@@ -1588,6 +1588,21 @@ fn tool_definitions_part3() -> Value {
             }
     },
     {
+            "name": "pdf_convert_pdfa",
+            "description": "Prepare a PDF toward PDF/A-1b, PDF/A-2b, or PDF/A-3b compliance (strips forbidden active/script entries, re-encodes LZW, writes XMP pdfaid metadata, optionally attaches a real ICC OutputIntent) and report remaining blockers honestly.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "output": { "type": "string" },
+                            "level": { "type": "string", "enum": ["1b", "2b", "3b"], "default": "1b" },
+                            "icc_path": { "type": "string" },
+                            "output_condition": { "type": "string" }
+                    },
+                    "required": ["input", "output"]
+            }
+    },
+    {
             "name": "pdf_search",
             "description": "Search for text across all pages of a PDF.",
             "inputSchema": {
@@ -2666,6 +2681,25 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
             };
             Ok(json!([{ "type": "text", "text": to_pretty_json(&res)? }]))
         }
+        "pdf_convert_pdfa" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
+            let level_name = args.get("level").and_then(Value::as_str).unwrap_or("1b");
+            let level = PdfALevel::from_name(level_name).ok_or_else(|| {
+                format!("Unknown PDF/A level '{level_name}'. Expected: 1b, 2b, or 3b")
+            })?;
+            let icc_bytes = match args.get("icc_path").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let p = policy.check_read_path(raw)?;
+                    Some(std::fs::read(p).map_err(|e| format!("Failed to read ICC profile: {e}"))?)
+                }
+                _ => None,
+            };
+            let condition = args.get("output_condition").and_then(Value::as_str);
+            let report = convert_to_pdfa(&input, level, icc_bytes.as_deref(), condition, &output)
+                .map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&report)? }]))
+        }
         "pdf_search" => {
             let path = policy.check_read_path(&get_str("path")?)?;
             let hits = search_text(&path, &get_str("query")?).map_err(|e| e.to_string())?;
@@ -2753,7 +2787,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names.len(), 58);
+        assert_eq!(names.len(), 59);
         for expected in [
             "pdf_word_to_pdf",
             "pdf_template",
@@ -2766,6 +2800,7 @@ mod tests {
             "pdf_extract_tables",
             "pdf_export_tables",
             "pdf_validate_pdfa",
+            "pdf_convert_pdfa",
             "pdf_index_build",
             "pdf_index_search",
             "pdf_measure",
@@ -2811,6 +2846,7 @@ mod tests {
         assert!(dispatch_tool("pdf_export_tables", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_index_build", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_annotate_measurement", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_convert_pdfa", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_add_bookmark", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_delete_bookmark", &json!({}), &ro).is_err());
         assert!(

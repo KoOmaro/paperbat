@@ -127,6 +127,16 @@ pub struct PdfAReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PdfAConversionReport {
+    pub level: PdfALevel,
+    pub pdf_version: String,
+    pub actions_taken: Vec<String>,
+    pub compliant: bool,
+    pub remaining_errors: Vec<PdfAIssue>,
+    pub warnings: Vec<PdfAIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreflightReport {
     pub pdf_version: String,
     pub page_count: u32,
@@ -2480,6 +2490,245 @@ fn validate_pdfa_doc(doc: &Document, level: PdfALevel) -> PdfAReport {
 pub fn validate_pdfa(path: &Path, level: PdfALevel) -> Result<PdfAReport> {
     let doc = crate::load::document(path)?;
     Ok(validate_pdfa_doc(&doc, level))
+}
+
+fn xml_escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Convert/prepare a PDF toward ISO 19005 PDF/A-1b, PDF/A-2b, or PDF/A-3b compliance.
+///
+/// Strips forbidden active/script/transfer entries (and `/EmbeddedFiles` for PDF/A-1b),
+/// re-encodes LZW streams to FlateDecode, normalizes PDF version, writes `pdfaid` XMP metadata,
+/// and optionally attaches a real caller-supplied ICC profile as a `GTS_PDFA1` OutputIntent.
+/// Re-runs [`validate_pdfa`] rules on the result so any remaining blockers (such as unembedded
+/// fonts or missing ICC profile) are reported honestly.
+pub fn convert_to_pdfa(
+    input: &Path,
+    level: PdfALevel,
+    icc_profile_bytes: Option<&[u8]>,
+    output_condition: Option<&str>,
+    output: &Path,
+) -> Result<PdfAConversionReport> {
+    let mut doc = crate::load::document(input)?;
+    if doc.is_encrypted() {
+        return Err(PdfError::InvalidInput(
+            "Cannot convert an encrypted PDF to PDF/A; unlock it first.".into(),
+        ));
+    }
+
+    let mut actions = Vec::new();
+
+    let target_version = match level {
+        PdfALevel::PdfA1b => "1.4",
+        PdfALevel::PdfA2b | PdfALevel::PdfA3b => "1.7",
+    };
+    if doc.version != target_version {
+        actions.push(format!(
+            "Updated PDF header version from {} to {target_version}",
+            doc.version
+        ));
+        doc.version = target_version.to_string();
+    }
+
+    let info_title = doc
+        .trailer
+        .get(b"Info")
+        .ok()
+        .and_then(|o| resolve_dict(&doc, o))
+        .and_then(|d| d.get(b"Title").ok())
+        .and_then(|o| match o {
+            Object::String(b, _) => Some(decode_pdf_string(b)),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut lzw_reencoded = 0usize;
+    let mut stripped_js = 0usize;
+    let mut stripped_aa = 0usize;
+    let mut stripped_tr = 0usize;
+    let mut stripped_emb = 0usize;
+
+    let obj_ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
+    for id in obj_ids {
+        let should_reencode = doc
+            .get_object(id)
+            .ok()
+            .and_then(|o| o.as_stream().ok())
+            .is_some_and(|s| stream_uses_lzw(&s.dict));
+        if should_reencode
+            && let Ok(Object::Stream(stream)) = doc.get_object_mut(id)
+            && let Ok(raw) = stream.decompressed_content()
+        {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            if enc.write_all(&raw).is_ok()
+                && let Ok(flated) = enc.finish()
+            {
+                stream.content = flated;
+                stream
+                    .dict
+                    .set("Filter", Object::Name(b"FlateDecode".to_vec()));
+                stream.dict.remove(b"DecodeParms");
+                stream.dict.remove(b"DP");
+                stream.dict.set("Length", stream.content.len() as i64);
+                lzw_reencoded += 1;
+            }
+        }
+
+        let dict = match doc.get_object_mut(id) {
+            Ok(Object::Dictionary(d)) => d,
+            Ok(Object::Stream(s)) => &mut s.dict,
+            _ => continue,
+        };
+        if dict.remove(b"JavaScript").is_some() {
+            stripped_js += 1;
+        }
+        if dict.remove(b"JS").is_some() {
+            stripped_js += 1;
+        }
+        if dict.remove(b"AA").is_some() {
+            stripped_aa += 1;
+        }
+        if dict.remove(b"TR").is_some() {
+            stripped_tr += 1;
+        }
+        if dict.remove(b"TR2").is_some() {
+            stripped_tr += 1;
+        }
+        if level == PdfALevel::PdfA1b {
+            if dict.remove(b"EmbeddedFiles").is_some() {
+                stripped_emb += 1;
+            }
+            if dict.remove(b"AF").is_some() {
+                stripped_emb += 1;
+            }
+            if dict.remove(b"Collection").is_some() {
+                stripped_emb += 1;
+            }
+            if dict.remove(b"EF").is_some() {
+                stripped_emb += 1;
+            }
+        }
+        if let Ok(Object::Dictionary(names)) = dict.get_mut(b"Names") {
+            if names.remove(b"JavaScript").is_some() {
+                stripped_js += 1;
+            }
+            if level == PdfALevel::PdfA1b && names.remove(b"EmbeddedFiles").is_some() {
+                stripped_emb += 1;
+            }
+        }
+        if let Ok(Object::Dictionary(oa)) = dict.get_mut(b"OpenAction")
+            && oa
+                .get(b"S")
+                .ok()
+                .and_then(|o| o.as_name().ok())
+                .is_some_and(|n| {
+                    matches!(
+                        n,
+                        b"JavaScript" | b"Launch" | b"Sound" | b"Movie" | b"RichMedia"
+                    )
+                })
+        {
+            dict.remove(b"OpenAction");
+            stripped_js += 1;
+        }
+    }
+
+    if lzw_reencoded > 0 {
+        actions.push(format!(
+            "Re-encoded {lzw_reencoded} LZW stream(s) to FlateDecode"
+        ));
+    }
+    if stripped_js > 0 {
+        actions.push(format!(
+            "Removed {stripped_js} JavaScript/forbidden action entr(ies)"
+        ));
+    }
+    if stripped_aa > 0 {
+        actions.push(format!(
+            "Removed {stripped_aa} additional-action (/AA) entr(ies)"
+        ));
+    }
+    if stripped_tr > 0 {
+        actions.push(format!(
+            "Removed {stripped_tr} transfer function (/TR, /TR2) entr(ies)"
+        ));
+    }
+    if stripped_emb > 0 {
+        actions.push(format!(
+            "Removed {stripped_emb} embedded file entr(ies) for PDF/A-1b"
+        ));
+    }
+
+    let part = level.part_number();
+    let title_xml = if info_title.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n      <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:title>",
+            xml_escape_text(info_title.trim())
+        )
+    };
+    let xmp = format!(
+        r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/" xmlns:pdf="http://ns.adobe.com/pdf/1.3/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <pdfaid:part>{part}</pdfaid:part>
+      <pdfaid:conformance>B</pdfaid:conformance>
+      <pdf:Producer>Paperbat</pdf:Producer>{title_xml}
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#
+    );
+    let meta_id = doc.add_object(Stream::new(
+        dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+        xmp.into_bytes(),
+    ));
+    let root_id = doc
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+        .map_err(|_| PdfError::InvalidInput("Missing catalog Root object".into()))?;
+    if let Ok(cat) = doc.get_object_mut(root_id).and_then(Object::as_dict_mut) {
+        cat.set("Metadata", Object::Reference(meta_id));
+    }
+    actions.push(format!("Wrote PDF/A-{part}B XMP metadata stream"));
+
+    if let Some(icc) = icc_profile_bytes.filter(|b| !b.is_empty()) {
+        let cond = output_condition
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sRGB IEC61966-2.1");
+        let icc_id = doc.add_object(Stream::new(dictionary! { "N" => 3 }, icc.to_vec()));
+        let oi = dictionary! {
+            "Type" => "OutputIntent",
+            "S" => "GTS_PDFA1",
+            "OutputConditionIdentifier" => Object::string_literal(cond),
+            "DestOutputProfile" => icc_id,
+        };
+        if let Ok(cat) = doc.get_object_mut(root_id).and_then(Object::as_dict_mut) {
+            cat.set("OutputIntents", Object::Array(vec![Object::Dictionary(oi)]));
+        }
+        actions.push(format!("Attached GTS_PDFA1 OutputIntent ({cond})"));
+    }
+
+    let report = validate_pdfa_doc(&doc, level);
+    crate::save_doc_atomic(&mut doc, output)?;
+
+    Ok(PdfAConversionReport {
+        level,
+        pdf_version: report.pdf_version,
+        actions_taken: actions,
+        compliant: report.compliant,
+        remaining_errors: report.errors,
+        warnings: report.warnings,
+    })
 }
 
 /// Run an Acrobat-style print & archival preflight audit checking font embedding, image resolution,
