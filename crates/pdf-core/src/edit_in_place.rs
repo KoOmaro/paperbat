@@ -164,6 +164,14 @@ pub(crate) fn page_rotation(doc: &Document, page_id: ObjectId) -> i32 {
     0
 }
 
+fn clamp01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn pdf_rect_to_norm(
     min_x: f32,
     min_y: f32,
@@ -174,10 +182,10 @@ fn pdf_rect_to_norm(
 ) -> (f32, f32, f32, f32) {
     let w = (vb[2] - vb[0]).abs().max(1.0);
     let h = (vb[3] - vb[1]).abs().max(1.0);
-    let u0 = ((min_x - vb[0]) / w).clamp(0.0, 1.0);
-    let u1 = ((max_x - vb[0]) / w).clamp(0.0, 1.0);
-    let v0 = ((min_y - vb[1]) / h).clamp(0.0, 1.0);
-    let v1 = ((max_y - vb[1]) / h).clamp(0.0, 1.0);
+    let u0 = clamp01((min_x - vb[0]) / w);
+    let u1 = clamp01((max_x - vb[0]) / w);
+    let v0 = clamp01((min_y - vb[1]) / h);
+    let v1 = clamp01((max_y - vb[1]) / h);
 
     let (nx0, ny0, nx1, ny1) = match rotation {
         90 => (v0, u0, v1, u1),
@@ -186,10 +194,10 @@ fn pdf_rect_to_norm(
         _ => (u0, 1.0 - v1, u1, 1.0 - v0),
     };
 
-    let nx = nx0.min(nx1).clamp(0.0, 0.995);
-    let ny = ny0.min(ny1).clamp(0.0, 0.995);
-    let nw = (nx1 - nx0).abs().clamp(0.002, 1.0 - nx);
-    let nh = (ny1 - ny0).abs().clamp(0.004, 1.0 - ny);
+    let nx = clamp01(nx0.min(nx1)).clamp(0.0, 0.995);
+    let ny = clamp01(ny0.min(ny1)).clamp(0.0, 0.995);
+    let nw = clamp01((nx1 - nx0).abs()).clamp(0.002, 1.0 - nx);
+    let nh = clamp01((ny1 - ny0).abs()).clamp(0.004, 1.0 - ny);
     (nx, ny, nw, nh)
 }
 
@@ -1220,7 +1228,7 @@ fn inspect_page_internal(
     page_id: ObjectId,
     page_1based: u32,
 ) -> Result<(PageEditableContent, Vec<MergedLineBlock>)> {
-    let (page, lines, _) = inspect_page_for_transforms(doc, page_id, page_1based)?;
+    let (page, lines, _) = inspect_page_for_transforms(doc, page_id, page_1based, false)?;
     Ok((page, lines))
 }
 
@@ -1242,6 +1250,7 @@ fn inspect_page_for_transforms(
     doc: &Document,
     page_id: ObjectId,
     page_1based: u32,
+    include_invisible: bool,
 ) -> Result<TransformInspection> {
     let vb = page_visible_box(doc, page_id);
     let rotation = page_rotation(doc, page_id);
@@ -1272,7 +1281,7 @@ fn inspect_page_for_transforms(
     // Inherited resources are not merged when a page overrides them.
     let resources = page_resources(doc, page_id);
 
-    let content_bytes = doc.get_page_content(page_id);
+    let content_bytes = crate::load::page_content(doc, page_id)?;
     let content = Content::decode(&content_bytes)?;
 
     let mut gs = GraphicsState::default();
@@ -1512,7 +1521,7 @@ fn inspect_page_for_transforms(
                     },
                 );
                 text_position_exact &= exact_advance;
-                if !measured.text.is_empty() && gs.tr != 3 {
+                if !measured.text.is_empty() && (include_invisible || gs.tr != 3) {
                     let (px0, py0) = mat_point(combined, measured.vis_start_adv, gs.ts);
                     let (px1, py1) = mat_point(combined, measured.vis_end_adv, gs.ts);
                     let eff_size = actual_eff_size.clamp(3.0, 144.0);
@@ -2048,6 +2057,23 @@ pub(crate) fn inspect_page_elements_in_doc(
     };
 
     let (content, _) = inspect_page_internal(doc, page_id, page_1based)?;
+    Ok(content)
+}
+
+pub(crate) fn inspect_page_elements_for_redaction(
+    doc: &Document,
+    page_1based: u32,
+) -> Result<PageEditableContent> {
+    let pages = doc.get_pages();
+    let total = pages.len() as u32;
+    let Some(&page_id) = pages.get(&page_1based) else {
+        return Err(PdfError::PageOutOfRange {
+            page: page_1based,
+            total,
+        });
+    };
+
+    let (content, _, _) = inspect_page_for_transforms(doc, page_id, page_1based, true)?;
     Ok(content)
 }
 
@@ -3969,7 +3995,8 @@ pub fn transform_pdf_object(
             content.operations.splice(start..end + 1, transformed);
         }
         EditableObjectKind::Text => {
-            let (page, lines, advances) = inspect_page_for_transforms(&doc, page_id, page_1based)?;
+            let (page, lines, advances) =
+                inspect_page_for_transforms(&doc, page_id, page_1based, false)?;
             let block = page
                 .text_blocks
                 .iter()

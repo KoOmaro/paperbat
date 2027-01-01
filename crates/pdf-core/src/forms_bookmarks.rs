@@ -2069,7 +2069,7 @@ fn mat_mul(m1: [f32; 6], m2: [f32; 6]) -> [f32; 6] {
 
 fn collect_image_draw_sizes_pt(doc: &Document, page_id: ObjectId) -> HashMap<String, (f32, f32)> {
     let mut drawn: HashMap<String, (f32, f32)> = HashMap::new();
-    let content_bytes = doc.get_page_content(page_id);
+    let content_bytes = crate::load::page_content(doc, page_id).unwrap_or_default();
     let Ok(content) = Content::decode(&content_bytes) else {
         return drawn;
     };
@@ -2230,7 +2230,9 @@ fn validate_pdfa_doc(doc: &Document, level: PdfALevel) -> PdfAReport {
             }
         }
 
-        if let Ok(content) = Content::decode(&doc.get_page_content(page_id)) {
+        if let Ok(bytes) = crate::load::page_content(doc, page_id)
+            && let Ok(content) = Content::decode(&bytes)
+        {
             for op in &content.operations {
                 if matches!(op.operator.as_str(), "rg" | "RG" | "k" | "K" | "g" | "G") {
                     uses_device_color = true;
@@ -2952,6 +2954,15 @@ pub fn insert_blank_page(input: &Path, after_page_1based: u32, output: &Path) ->
         });
     }
 
+    let catalog_id = doc.trailer.get(b"Root")?.as_reference()?;
+    let old_pages_root = doc
+        .get_dictionary(catalog_id)
+        .ok()
+        .and_then(|d| d.get(b"Pages").ok())
+        .and_then(|o| o.as_reference().ok());
+    let old_page_ids: HashSet<ObjectId> = source_pages.values().copied().collect();
+    let mut page_remap: HashMap<ObjectId, ObjectId> = HashMap::new();
+
     let pages_root_id = doc.new_object_id();
     let mut new_kids: Vec<Object> = Vec::with_capacity((total + 1) as usize);
 
@@ -2973,6 +2984,7 @@ pub fn insert_blank_page(input: &Path, after_page_1based: u32, output: &Path) ->
         let mut dict = standalone_page(&doc, orig_id)?;
         dict.set("Parent", pages_root_id);
         let cloned_id = doc.add_object(Object::Dictionary(dict));
+        page_remap.insert(orig_id, cloned_id);
         new_kids.push(Object::Reference(cloned_id));
 
         if page_num == after_page_1based {
@@ -2990,11 +3002,17 @@ pub fn insert_blank_page(input: &Path, after_page_1based: u32, output: &Path) ->
         }),
     );
 
-    let catalog_id = doc.trailer.get(b"Root")?.as_reference()?;
     if let Ok(cat) = doc.get_object_mut(catalog_id).and_then(Object::as_dict_mut) {
         cat.set("Pages", pages_root_id);
     }
 
+    crate::page::remap_and_drop_old_pages(
+        &mut doc,
+        old_pages_root,
+        pages_root_id,
+        &old_page_ids,
+        &page_remap,
+    );
     doc.prune_objects();
     doc.renumber_objects();
     doc.compress();

@@ -96,7 +96,12 @@ fn resolve_array_ref<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a [Obje
 }
 
 fn parse_cid_font_widths(doc: &Document, font_dict: &Dictionary) -> Option<CidFontWidths> {
-    if font_dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) != Some(b"Type0") {
+    if font_dict
+        .get(b"Subtype")
+        .ok()
+        .and_then(|o| o.as_name().ok())
+        != Some(b"Type0")
+    {
         return None;
     }
     let desc_entry = font_dict.get(b"DescendantFonts").ok()?;
@@ -125,7 +130,8 @@ fn parse_cid_font_widths(doc: &Document, font_dict: &Dictionary) -> Option<CidFo
                 }
                 i += 2;
             } else if i + 2 < arr.len() {
-                let c_last = (num(arr.get(i + 1)).max(0.0) as u16).min(c_first.saturating_add(4096));
+                let c_last =
+                    (num(arr.get(i + 1)).max(0.0) as u16).min(c_first.saturating_add(4096));
                 let w = num(arr.get(i + 2)) / 1000.0;
                 for cid in c_first..=c_last {
                     widths.insert(cid, w);
@@ -488,7 +494,7 @@ fn extract_stream_fragments(
 /// Extract positioned text fragments from one page, in stream order.
 pub fn extract_page_fragments(doc: &Document, page_id: ObjectId) -> Vec<TextFragment> {
     let resources = crate::edit_in_place::page_resources(doc, page_id);
-    let content_data = doc.get_page_content(page_id);
+    let content_data = crate::load::page_content(doc, page_id).unwrap_or_default();
     let base_fonts = BTreeMap::new();
     let mut visited_forms = HashSet::new();
     let mut fragments = Vec::new();
@@ -507,7 +513,9 @@ pub fn extract_page_fragments(doc: &Document, page_id: ObjectId) -> Vec<TextFrag
 
 fn push_visual_rtl_frag(out: &mut String, text: &str) {
     if text.chars().count() > 1
-        && (crate::rtl::has_rtl_chars(text) || text.contains('\u{200c}') || text.contains('\u{200d}'))
+        && (crate::rtl::has_rtl_chars(text)
+            || text.contains('\u{200c}')
+            || text.contains('\u{200d}'))
     {
         // Multi-codepoint /ToUnicode sequences on a single glyph (such as ZWNJ attached
         // to the preceding Persian letter or a Lam-Alef ligature) are already in logical

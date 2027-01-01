@@ -9,6 +9,17 @@ use std::path::Path;
 /// The MCP server may apply a smaller per-server limit before calling into this loader.
 pub const MAX_PDF_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Maximum decompressed page content stream size (64 MiB) to guard against
+/// decompression bombs during inspection, layout analysis, and preflight.
+pub(crate) const MAX_DECOMPRESSED_STREAM_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) fn page_content(doc: &Document, page_id: lopdf::ObjectId) -> crate::Result<Vec<u8>> {
+    doc.get_page_content_with_limit(page_id, MAX_DECOMPRESSED_STREAM_BYTES)
+        .map_err(|e| {
+            crate::PdfError::InvalidInput(format!("Page content stream could not be decoded: {e}"))
+        })
+}
+
 pub(crate) fn document_raw(path: &Path) -> lopdf::Result<Document> {
     Document::load_mem(&read(path)?)
 }
