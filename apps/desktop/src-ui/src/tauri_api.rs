@@ -288,6 +288,37 @@ pub struct NormPoint {
     pub y: f32,
 }
 
+/// One pen sample: position normalized to the displayed page, and pressure from 0 to 1.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InkPoint {
+    pub x: f32,
+    pub y: f32,
+    pub pressure: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InkStroke {
+    pub page: u32,
+    pub points: Vec<InkPoint>,
+    /// Line width in points at neutral pressure.
+    pub width: f32,
+    pub color: RgbColor,
+}
+
+/// Address of a stroke stored in the PDF, valid for the file it was listed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InkStrokeRef {
+    pub page: u32,
+    pub annot_index: usize,
+    pub stroke_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredInkStroke {
+    pub at: InkStrokeRef,
+    pub stroke: InkStroke,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CropMargins {
     pub top: f32,
@@ -1244,24 +1275,20 @@ pub async fn delete_annotation(
     .await
 }
 
-pub async fn add_freehand_ink(
+pub async fn list_ink_strokes(path: &str) -> Result<Vec<StoredInkStroke>, String> {
+    tauri_invoke("cmd_list_ink_strokes", &serde_json::json!({ "path": path })).await
+}
+
+/// Erase stored strokes and add new ones in one save.
+pub async fn edit_ink(
     input: &str,
-    page: u32,
-    strokes: &[Vec<NormPoint>],
-    stroke_width: f32,
-    color: RgbColor,
+    erase: &[InkStrokeRef],
+    add: &[InkStroke],
     output: &str,
 ) -> Result<(), String> {
     tauri_invoke_unit(
-        "cmd_add_freehand_ink",
-        &serde_json::json!({
-            "input": input,
-            "page": page,
-            "strokes": strokes,
-            "strokeWidth": stroke_width,
-            "color": color,
-            "output": output
-        }),
+        "cmd_edit_ink",
+        &serde_json::json!({ "input": input, "erase": erase, "add": add, "output": output }),
     )
     .await
 }

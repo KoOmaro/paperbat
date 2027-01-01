@@ -2540,7 +2540,8 @@ kbd,
   background: var(--bg-banner);
   border-bottom: 1px solid var(--bg-banner-border);
   color: var(--text);
-  padding: 7px 14px;
+  /* The quick bar floats over the left edge. */
+  padding: 7px 14px 7px 72px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2569,6 +2570,65 @@ kbd,
 /* Without this a pen or finger pans the page, and the browser cancels the stroke. */
 .viewer-scroll.draw-mode .page-stage {
   touch-action: none;
+  user-select: none;
+}
+
+/* Markers of existing comments must not catch the pen. */
+.viewer-scroll.draw-mode .pdf-annot-marker,
+.viewer-scroll.draw-mode .pdf-annot-drawing {
+  pointer-events: none;
+}
+
+.pdf-ink-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.ink-swatch {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  background-clip: content-box;
+  cursor: pointer;
+}
+
+.ink-swatch.active {
+  border-color: var(--blue);
+}
+
+.ink-separator {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+}
+
+.ink-width {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.ink-width.active {
+  border-color: var(--blue);
+}
+
+.ink-width > span {
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .viewer-scroll.hand-panning {

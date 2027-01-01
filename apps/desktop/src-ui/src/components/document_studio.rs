@@ -7,10 +7,11 @@ use crate::components::page_drag::{DragAxis, PageDrag, apply_slot_move};
 use crate::components::signature_modal::SignatureModal;
 use crate::i18n::use_i18n;
 use crate::icons::*;
+use crate::ink::{self, INK_WIDTHS, InkSession, PageSlot};
 use crate::tauri_api::{
     self, BookmarkItem, CompareReport, CropMargins, DocumentAnnotation, EditableImageBlock,
-    EditableObjectKind, EditableTextBlock, FormFieldInfo, HeaderFooterConfig, NormPoint,
-    NormalizedRect, PageEditableContent, PageTransform, PatternRedactReport, PdfSummary,
+    EditableObjectKind, EditableTextBlock, FormFieldInfo, HeaderFooterConfig, InkPoint, NormPoint,
+    NormalizedRect, PageEditableContent, PageInfo, PageTransform, PatternRedactReport, PdfSummary,
     PreflightReport, RenderedPage, RgbColor, SearchHit, SignatureInfo, SystemFontFamily,
     format_bytes, hex_to_rgb, rgb_to_hex,
 };
@@ -456,46 +457,42 @@ fn active_stage_el(idx: usize) -> Option<web_sys::Element> {
         .get_element_by_id(&format!("pdf-page-stage-{idx}"))
 }
 
-/// A freehand stroke that is not applied yet. It stays on the page it was drawn on, whichever
-/// page is active when the user scrolls on or presses Apply.
-#[derive(Clone, Debug, PartialEq)]
-struct InkStroke {
-    page: u32,
-    points: Vec<NormPoint>,
-}
-
-/// Pages that have pending strokes, in the order they were first drawn on.
-fn inked_pages(strokes: &[InkStroke]) -> Vec<u32> {
-    let mut out = Vec::new();
-    for stroke in strokes {
-        if !out.contains(&stroke.page) {
-            out.push(stroke.page);
-        }
-    }
-    out
-}
-
 /// What a pointer does on the page while Freehand Draw is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DrawPointer {
     Draw,
+    Erase,
     Pan,
     Ignore,
 }
 
 /// Pens and the left mouse button draw. Fingers draw until a pen has been used on this device;
-/// from then on they scroll, and a palm resting next to the pen does nothing.
+/// from then on they scroll, and a palm resting next to the pen does nothing. A pen erases with
+/// its other end or while its side button is held.
 fn classify_draw_pointer(
     pointer_type: &str,
     button: i16,
+    buttons: u16,
+    eraser_selected: bool,
     pen_used_before: bool,
     pen_active: bool,
 ) -> DrawPointer {
+    const SIDE_BUTTON: u16 = 2;
+    const ERASER_END: u16 = 32;
+    let tool = if eraser_selected {
+        DrawPointer::Erase
+    } else {
+        DrawPointer::Draw
+    };
     match pointer_type {
         "touch" if pen_active => DrawPointer::Ignore,
         "touch" if pen_used_before => DrawPointer::Pan,
-        "pen" | "touch" => DrawPointer::Draw,
-        _ if button == 0 => DrawPointer::Draw,
+        "touch" => tool,
+        "pen" if buttons & (SIDE_BUTTON | ERASER_END) != 0 || button == 2 || button == 5 => {
+            DrawPointer::Erase
+        }
+        "pen" => tool,
+        _ if button == 0 => tool,
         _ => DrawPointer::Ignore,
     }
 }
@@ -504,14 +501,111 @@ fn classify_draw_pointer(
 const PALM_GUARD_MS: f64 = 500.0;
 const PEN_USED_STORAGE_KEY: &str = "paperbat.studio.pen_used";
 
+/// Radius of the eraser on screen, in CSS pixels.
+const ERASER_RADIUS_PX: f64 = 9.0;
+const ERASER_CURSOR: &str = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='22' height='22'%3E%3Ccircle cx='11' cy='11' r='9' fill='white' fill-opacity='.6' stroke='%23333' stroke-width='1.5'/%3E%3C/svg%3E\") 11 11, crosshair";
+
 /// One-finger scroll while Freehand Draw keeps the browser from panning.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FingerPan {
     pointer_id: i32,
-    start_x: i32,
-    start_y: i32,
-    scroll_left: i32,
-    scroll_top: i32,
+    x: f64,
+    y: f64,
+    time: f64,
+    /// Speed in CSS pixels per millisecond, so that the page glides on after the finger lifts.
+    vx: f64,
+    vy: f64,
+}
+
+impl FingerPan {
+    /// Move the finger and return how far to scroll.
+    fn move_to(&mut self, x: f64, y: f64, time: f64) -> (f64, f64) {
+        let (dx, dy) = (self.x - x, self.y - y);
+        let dt = (time - self.time).max(1.0);
+        self.vx = self.vx * 0.6 + dx / dt * 0.4;
+        self.vy = self.vy * 0.6 + dy / dt * 0.4;
+        (self.x, self.y, self.time) = (x, y, time);
+        (dx, dy)
+    }
+}
+
+/// Keep scrolling with falling speed until it stops or `glide` changes.
+fn glide_on(
+    viewer: web_sys::HtmlElement,
+    glide: StoredValue<u32>,
+    run: u32,
+    speed: (f64, f64),
+    last: f64,
+) {
+    request_animation_frame(move || {
+        if glide.try_get_value() != Some(run) || speed.0.hypot(speed.1) < 0.03 {
+            return;
+        }
+        let now = js_sys::Date::now();
+        let dt = (now - last).clamp(1.0, 50.0);
+        viewer.scroll_by_with_x_and_y(speed.0 * dt, speed.1 * dt);
+        let slower = (-dt / 325.0).exp();
+        glide_on(
+            viewer,
+            glide,
+            run,
+            (speed.0 * slower, speed.1 * slower),
+            now,
+        );
+    });
+}
+
+/// `clientX` or `clientY` with the fractions that the typed getters drop.
+fn event_number(ev: &wasm_bindgen::JsValue, name: &str) -> Option<f64> {
+    js_sys::Reflect::get(ev, &wasm_bindgen::JsValue::from_str(name))
+        .ok()?
+        .as_f64()
+}
+
+/// All samples since the last event. Browsers merge fast pen input into one event per frame.
+fn coalesced_events(ev: &web_sys::PointerEvent) -> Vec<wasm_bindgen::JsValue> {
+    let events = js_sys::Reflect::get(ev, &wasm_bindgen::JsValue::from_str("getCoalescedEvents"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        .and_then(|f| f.call0(ev).ok())
+        .map(|list| js_sys::Array::from(&list).to_vec())
+        .unwrap_or_default();
+    if events.is_empty() {
+        vec![ev.clone().into()]
+    } else {
+        events
+    }
+}
+
+/// Pen position and pressure on a page stage.
+fn ink_points(
+    ev: &web_sys::PointerEvent,
+    events: &[wasm_bindgen::JsValue],
+    stage: &web_sys::Element,
+) -> Vec<InkPoint> {
+    let rect = stage.get_bounding_client_rect();
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Vec::new();
+    }
+    let is_pen = ev.pointer_type() == "pen";
+    events
+        .iter()
+        .filter_map(|e| {
+            let x = (event_number(e, "clientX")? - rect.left()) / rect.width();
+            let y = (event_number(e, "clientY")? - rect.top()) / rect.height();
+            // Only pens measure pressure.
+            let pressure = if is_pen {
+                event_number(e, "pressure").unwrap_or(0.5) as f32
+            } else {
+                ink::NEUTRAL_PRESSURE
+            };
+            Some(InkPoint {
+                x: x.clamp(0.0, 1.0) as f32,
+                y: y.clamp(0.0, 1.0) as f32,
+                pressure,
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1136,6 +1230,21 @@ fn viewer_dpr() -> f32 {
         .clamp(1.0, 3.0)
 }
 
+/// Size of a page on screen in points.
+fn page_display_size(meta: &[PageInfo], item: &OrganizeGridItem) -> (f32, f32) {
+    let (w, h) = meta
+        .iter()
+        .find(|mp| mp.page_number == item.source_page)
+        .map(|mp| (mp.width_pt.max(120.0), mp.height_pt.max(120.0)))
+        .unwrap_or((595.28, 841.89));
+    // inspect_pdf already returns displayed (rotated) dimensions; only swap for unsaved UI rotation.
+    if (item.rotate_delta % 180).abs() == 90 {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+
 /// Snap stage CSS dimensions to exact physical pixels at the active DPR.
 fn snap_stage_css_size(base_w: f32, base_h: f32, vis_zoom: f32, dpr: f32) -> (f32, f32) {
     let d = if dpr.is_finite() {
@@ -1589,6 +1698,9 @@ fn remember_page_index(original_path: &str, index: usize) {
 #[component]
 pub fn DocumentStudio(
     tab: Signal<OpenTab>,
+    ink: InkSession,
+    /// Write the ink that is still waiting to the working file.
+    on_commit_ink: Callback<()>,
     home_prefs: ReadSignal<HomePrefs>,
     on_apply_edit: Callback<AppliedEdit>,
     /// A signed revision (working file) and where the user saved it, if they did.
@@ -1801,14 +1913,14 @@ pub fn DocumentStudio(
     let (stamp_index, set_stamp_index) = signal::<usize>(0);
 
     // Freehand ink drawing
-    let (ink_strokes, set_ink_strokes) = signal::<Vec<InkStroke>>(Vec::new());
-    // Pointer that is drawing the last stroke right now.
+    // Pointer that is drawing or erasing right now.
     let drawing_ink = StoredValue::new(None::<i32>);
     let finger_pan = StoredValue::new(None::<FingerPan>);
+    // Changes whenever a glide after a finger scroll has to stop.
+    let glide = StoredValue::new(0_u32);
     let pen_used =
         StoredValue::new(tauri_api::storage_get(PEN_USED_STORAGE_KEY).as_deref() == Some("1"));
     let last_pen_event = StoredValue::new(f64::MIN);
-    let (ink_color, set_ink_color) = signal(TEXT_COLORS[2]);
 
     // Search, Summary, Compare, Bookmarks, Forms, Preflight & Extracted Text
     let (search_query, set_search_query) = signal(String::new());
@@ -2083,7 +2195,7 @@ pub fn DocumentStudio(
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::list_annotations(&path).await {
                 Ok(list) => {
-                    if tab.with_untracked(|t| t.meta.file_path == path) {
+                    if tab.try_with_untracked(|t| t.meta.file_path == path) == Some(true) {
                         let mut drafts = HashMap::with_capacity(list.len());
                         for a in &list {
                             if a.kind == "comment" {
@@ -2095,7 +2207,7 @@ pub fn DocumentStudio(
                     }
                 }
                 Err(_) => {
-                    if tab.with_untracked(|t| t.meta.file_path == path) {
+                    if tab.try_with_untracked(|t| t.meta.file_path == path) == Some(true) {
                         set_annotations.try_set(Vec::new());
                     }
                 }
@@ -2614,7 +2726,6 @@ pub fn DocumentStudio(
                 width: 0.28,
                 height: 0.075,
             }),
-            QuickMode::Draw => set_ink_strokes.set(Vec::new()),
             _ => {}
         }
     };
@@ -2875,7 +2986,11 @@ pub fn DocumentStudio(
             set_form_draft.set(HashMap::new());
             set_signatures_info.set(None);
             set_preflight.set(None);
-            set_ink_strokes.set(Vec::new());
+            ink.path_changed(&current.id, &current.meta.file_path);
+            if tab_changed {
+                // Strokes belong to the document they were drawn on.
+                on_commit_ink.run(());
+            }
             set_editable_content.set(None);
             set_selected_text_block.set(None);
             set_selected_image_block.set(None);
@@ -3166,13 +3281,95 @@ pub fn DocumentStudio(
         }
     });
 
+    Effect::new(move |_| ink.set_edit_running(busy.get()));
+    on_cleanup(move || ink.set_edit_running(false));
+
+    // Ink preview: repaint after the page elements have their new size.
+    let ink_repaint_queued = StoredValue::new(false);
+    Effect::new(move |_| {
+        ink.track();
+        pages.track();
+        rendered_pages.track();
+        zoom.track();
+        dpr.track();
+        tab.track();
+        presentation_mode.track();
+        if ink_repaint_queued.get_value() {
+            return;
+        }
+        ink_repaint_queued.set_value(true);
+        request_animation_frame(move || {
+            if ink_repaint_queued.try_set_value(false).is_some() {
+                return;
+            }
+            let slots: Vec<PageSlot> = tab.with_untracked(|t| {
+                pages.with_untracked(|list| {
+                    list.iter()
+                        .enumerate()
+                        .map(|(idx, item)| {
+                            let size = page_display_size(&t.meta.pages, item);
+                            (idx, item.source_page, size)
+                        })
+                        .collect()
+                })
+            });
+            ink.repaint(&tab.with_untracked(|t| t.id.clone()), &slots);
+        });
+    });
+
+    // Leaving Freehand Draw, for whatever reason, writes the strokes instead of dropping them.
+    Effect::new(move |was_drawing: Option<bool>| {
+        let drawing = quick_mode.get() == QuickMode::Draw;
+        if was_drawing == Some(true) && !drawing {
+            on_commit_ink.run(());
+        }
+        drawing
+    });
+    on_cleanup(move || on_commit_ink.run(()));
+    Effect::new(move |_| {
+        if print_modal_open.get() || organize_grid_open.get() {
+            on_commit_ink.run(());
+        }
+    });
+    // Other tools work on the file, so write the strokes as soon as the user turns to them.
+    let ink_pointer_handle =
+        window_event_listener(leptos::ev::pointerdown, move |e: web_sys::PointerEvent| {
+            let stays = e
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                .and_then(|el| {
+                    el.closest(".viewer-scroll, [data-keeps-ink]")
+                        .ok()
+                        .flatten()
+                })
+                .is_some();
+            if quick_mode.get_untracked() == QuickMode::Draw && !stays {
+                on_commit_ink.run(());
+            }
+        });
+    on_cleanup(move || ink_pointer_handle.remove());
+
+    // The eraser needs the strokes that are stored in the PDF.
+    Effect::new(move |_| {
+        let path = tab.with(|t| t.meta.file_path.clone());
+        if quick_mode.get() != QuickMode::Draw {
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            let list = tauri_api::list_ink_strokes(&path).await.unwrap_or_default();
+            if tab.try_with_untracked(|t| t.meta.file_path == path) == Some(true) {
+                ink.set_stored(path, list);
+            }
+        });
+    });
+
     // Render only a window of pages around the active page, center-out, and
     // evict images that fall outside the keep radius. Re-runs when the file,
     // page list, zoom, or active page changes, so scrolling reprioritizes
     // immediately instead of queueing behind every page of a large file
     // (issue #53: blank pages and unbounded WebView memory on big PDFs).
     Effect::new(move |_| {
-        let path = tab.with(|t| t.meta.file_path.clone());
+        let (tab_id, path) = tab.with(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page_nums: Vec<u32> = pages.with(|list| list.iter().map(|p| p.source_page).collect());
         let scale = (zoom.get() * dpr.get()).clamp(0.15, 6.0);
         // Tracked on purpose: scrolling to another page must reprioritize.
@@ -3252,6 +3449,12 @@ pub fn DocumentStudio(
                             return;
                         }
                         last_page_pixels = u64::from(res.width) * u64::from(res.height);
+                        let (settled_tab, settled_path) = (tab_id.clone(), path.clone());
+                        // By then the browser has decoded the new image, so ink does not flicker.
+                        set_timeout(
+                            move || ink.page_rendered(&settled_tab, &settled_path, pnum),
+                            std::time::Duration::from_millis(150),
+                        );
                         set_rendered_pages.try_update(|map| {
                             map.insert(pnum, res);
                             evict_excess_retained_pages(
@@ -3850,7 +4053,6 @@ pub fn DocumentStudio(
                 set_pending_insert_image.set(None);
                 set_pending_insert_image_preview.set(None);
                 set_pending_insert_image_aspect.set(None);
-                set_ink_strokes.set(Vec::new());
                 set_compare_report.set(None);
                 set_organize_grid_open.set(false);
                 return;
@@ -4432,8 +4634,24 @@ pub fn DocumentStudio(
         }
     };
 
-    let start_draw_pointer = move |ev: &leptos::ev::PointerEvent, page: u32| {
+    // Erasing ink that is stored in the PDF changes the file at once.
+    let finish_erasing = move || {
+        if ink.finish_erase() {
+            on_commit_ink.run(());
+        }
+    };
+    let ink_target = move || tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
+    let eraser_radius_pt = |stage: &web_sys::Element, page_width: f32| {
+        let css_width = stage.get_bounding_client_rect().width().max(1.0);
+        (ERASER_RADIUS_PX / css_width) as f32 * page_width
+    };
+
+    let start_draw_pointer = move |ev: &leptos::ev::PointerEvent, slot: PageSlot| {
         note_pen(ev);
+        glide.update_value(|n| *n = n.wrapping_add(1));
+        if current_rotate_delta.get_untracked() != 0 {
+            return;
+        }
         let Some(stage) = ev
             .current_target()
             .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
@@ -4441,52 +4659,54 @@ pub fn DocumentStudio(
             return;
         };
         let pen_active = js_sys::Date::now() - last_pen_event.get_value() < PALM_GUARD_MS;
-        match classify_draw_pointer(
+        let action = classify_draw_pointer(
             &ev.pointer_type(),
             ev.button(),
+            ev.buttons(),
+            ink.eraser.get_untracked(),
             pen_used.get_value(),
             pen_active,
-        ) {
-            DrawPointer::Draw if drawing_ink.get_value().is_none() => {
-                let Some(pt) = norm_point_in(&stage, ev.client_x(), ev.client_y()) else {
+        );
+        match action {
+            DrawPointer::Draw | DrawPointer::Erase if drawing_ink.get_value().is_none() => {
+                let Some(first) = ink_points(ev, &[ev.clone().into()], &stage).pop() else {
                     return;
                 };
                 let _ = stage.set_pointer_capture(ev.pointer_id());
                 drawing_ink.set_value(Some(ev.pointer_id()));
-                set_ink_strokes.update(|strokes| {
-                    strokes.push(InkStroke {
-                        page,
-                        points: vec![pt],
-                    });
-                });
+                let (tab_id, path) = ink_target();
+                if action == DrawPointer::Erase {
+                    let radius = eraser_radius_pt(&stage, slot.2.0);
+                    ink.start_erase(tab_id, &path, slot, first, radius);
+                } else {
+                    ink.start_stroke(tab_id, slot, first, &stage);
+                }
             }
             DrawPointer::Pan if finger_pan.get_value().is_none() => {
-                if let Some(viewer) = viewer_ref.get_untracked() {
-                    let _ = stage.set_pointer_capture(ev.pointer_id());
-                    finger_pan.set_value(Some(FingerPan {
-                        pointer_id: ev.pointer_id(),
-                        start_x: ev.client_x(),
-                        start_y: ev.client_y(),
-                        scroll_left: viewer.scroll_left(),
-                        scroll_top: viewer.scroll_top(),
-                    }));
-                }
+                let _ = stage.set_pointer_capture(ev.pointer_id());
+                finger_pan.set_value(Some(FingerPan {
+                    pointer_id: ev.pointer_id(),
+                    x: f64::from(ev.client_x()),
+                    y: f64::from(ev.client_y()),
+                    time: js_sys::Date::now(),
+                    vx: 0.0,
+                    vy: 0.0,
+                }));
             }
             // A second finger zooms, so it ends the one-finger scroll or the line it began.
             DrawPointer::Pan => finger_pan.set_value(None),
-            DrawPointer::Draw if ev.pointer_type() == "touch" => {
+            DrawPointer::Draw | DrawPointer::Erase if ev.pointer_type() == "touch" => {
                 drawing_ink.set_value(None);
-                set_ink_strokes.update(|strokes| {
-                    strokes.pop();
-                });
+                ink.cancel_stroke();
+                finish_erasing();
             }
-            DrawPointer::Draw | DrawPointer::Ignore => {}
+            DrawPointer::Draw | DrawPointer::Erase | DrawPointer::Ignore => {}
         }
     };
 
-    let on_stage_pointer_down = move |ev: leptos::ev::PointerEvent, page: u32| {
+    let on_stage_pointer_down = move |ev: leptos::ev::PointerEvent, slot: PageSlot| {
         if quick_mode.get_untracked() == QuickMode::Draw {
-            start_draw_pointer(&ev, page);
+            start_draw_pointer(&ev, slot);
             return;
         }
         let Some(pt) = get_norm_point(ev.client_x(), ev.client_y()) else {
@@ -4544,29 +4764,32 @@ pub fn DocumentStudio(
             return;
         }
         note_pen(&ev);
-        if let Some(pan) = finger_pan.get_value()
+        if let Some(mut pan) = finger_pan.get_value()
             && pan.pointer_id == ev.pointer_id()
-            && let Some(viewer) = viewer_ref.get_untracked()
         {
-            viewer.set_scroll_left(pan.scroll_left - (ev.client_x() - pan.start_x));
-            viewer.set_scroll_top(pan.scroll_top - (ev.client_y() - pan.start_y));
+            let (x, y) = (f64::from(ev.client_x()), f64::from(ev.client_y()));
+            let (dx, dy) = pan.move_to(x, y, js_sys::Date::now());
+            finger_pan.set_value(Some(pan));
+            if let Some(viewer) = viewer_ref.get_untracked() {
+                viewer.scroll_by_with_x_and_y(dx, dy);
+            }
             return;
         }
         if drawing_ink.get_value() != Some(ev.pointer_id()) {
             return;
         }
-        let Some(pt) = ev
+        let Some(stage) = ev
             .current_target()
             .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-            .and_then(|stage| norm_point_in(&stage, ev.client_x(), ev.client_y()))
         else {
             return;
         };
-        set_ink_strokes.update(|strokes| {
-            if let Some(last) = strokes.last_mut() {
-                last.points.push(pt);
-            }
-        });
+        let samples = ink_points(&ev, &coalesced_events(&ev), &stage);
+        ink.extend_stroke(&samples, &stage);
+        if let Some(page_width) = ink.erasing_page_width() {
+            let radius = eraser_radius_pt(&stage, page_width);
+            ink.extend_erase(&ink_target().1, &samples, radius);
+        }
     };
 
     // Also runs on pointercancel: without it a hovering pen would keep extending the stroke.
@@ -4581,12 +4804,26 @@ pub fn DocumentStudio(
         }
         if drawing_ink.get_value() == Some(ev.pointer_id()) {
             drawing_ink.set_value(None);
+            if let Some(stage) = ev
+                .current_target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            {
+                ink.finish_stroke(&stage);
+            }
+            finish_erasing();
         }
-        if finger_pan
-            .get_value()
-            .is_some_and(|pan| pan.pointer_id == ev.pointer_id())
+        if let Some(pan) = finger_pan.get_value()
+            && pan.pointer_id == ev.pointer_id()
         {
             finger_pan.set_value(None);
+            let now = js_sys::Date::now();
+            // A finger that rests before it lifts stops the page where it is.
+            if now - pan.time < 80.0
+                && let Some(viewer) = viewer_ref.get_untracked()
+            {
+                let run = glide.get_value();
+                glide_on(viewer.into(), glide, run, (pan.vx, pan.vy), now);
+            }
         }
     };
 
@@ -4897,6 +5134,15 @@ pub fn DocumentStudio(
             set_busy.try_set(false);
         });
     };
+
+    // A rotation that is not applied yet is only previewed, so strokes would end up elsewhere on
+    // the page. Freehand Draw applies it first.
+    Effect::new(move |_| {
+        let rotated = pages.with(|list| list.iter().any(|p| p.rotate_delta != 0));
+        if rotated && quick_mode.get() == QuickMode::Draw && !busy.get_untracked() {
+            handle_save_organized_live();
+        }
+    });
 
     let handle_insert_blank_page = move |after_page_1_based: u32| {
         let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
@@ -5622,6 +5868,11 @@ pub fn DocumentStudio(
 
     let handle_apply_interactive = move |_| {
         let mode = quick_mode.get_untracked();
+        if mode == QuickMode::Draw {
+            // Drawing goes on; the strokes are written meanwhile.
+            on_commit_ink.run(());
+            return;
+        }
         let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         let rect = overlay_rect.get_untracked();
@@ -5644,8 +5895,6 @@ pub fn DocumentStudio(
         let total_pages = tab.with_untracked(|t| t.meta.page_count);
         let comment = note_comment.get_untracked();
         let npos = note_pos.get_untracked();
-        let strokes = ink_strokes.get_untracked();
-        let icolor = ink_color.get_untracked().rgb;
         let preset = STAMP_PRESETS[stamp_index.get_untracked().min(STAMP_PRESETS.len() - 1)];
         let region_hl = hex_to_rgb(&region_highlight_hex.get_untracked()).unwrap_or(RgbColor {
             r: 1.0,
@@ -5721,27 +5970,6 @@ pub fn DocumentStudio(
                             )
                             .await
                         }
-                        QuickMode::Draw => {
-                            // Later pages build on the file that already has the earlier ones.
-                            let mut res = Ok(());
-                            let mut source = path.clone();
-                            for ink_page in inked_pages(&strokes) {
-                                let on_page: Vec<Vec<NormPoint>> = strokes
-                                    .iter()
-                                    .filter(|s| s.page == ink_page)
-                                    .map(|s| s.points.clone())
-                                    .collect();
-                                res = tauri_api::add_freehand_ink(
-                                    &source, ink_page, &on_page, 2.6, icolor, &out,
-                                )
-                                .await;
-                                if res.is_err() {
-                                    break;
-                                }
-                                source = out.clone();
-                            }
-                            res
-                        }
                         QuickMode::Highlight => {
                             tauri_api::add_highlight(&path, page, rect, region_hl, &out).await
                         }
@@ -5760,6 +5988,7 @@ pub fn DocumentStudio(
                         QuickMode::Select
                         | QuickMode::Hand
                         | QuickMode::EditContent
+                        | QuickMode::Draw
                         | QuickMode::CertSign => Ok(()),
                     };
                     match res {
@@ -5779,7 +6008,6 @@ pub fn DocumentStudio(
                             set_pending_insert_image.try_set(None);
                             set_pending_insert_image_preview.try_set(None);
                             set_pending_insert_image_aspect.try_set(None);
-                            set_ink_strokes.try_set(Vec::new());
                             // Pasting while editing stays in the editor.
                             let next = if mode == QuickMode::InsertImage {
                                 image_return_mode
@@ -6618,7 +6846,8 @@ pub fn DocumentStudio(
                     <button
                         type="button"
                         class="rail-btn"
-                        disabled=move || tab.with(|t| t.undo_stack.is_empty()) || busy.get()
+                        data-keeps-ink="true"
+                        disabled=move || (tab.with(|t| t.undo_stack.is_empty()) && !ink.can_undo()) || busy.get()
                         title=move || i18n.t("studio.undo_title", "Undo (Ctrl+Z)")
                         on:click=move |_| on_undo.run(())
                     >
@@ -6627,7 +6856,8 @@ pub fn DocumentStudio(
                     <button
                         type="button"
                         class="rail-btn"
-                        disabled=move || tab.with(|t| t.redo_stack.is_empty()) || busy.get()
+                        data-keeps-ink="true"
+                        disabled=move || (tab.with(|t| t.redo_stack.is_empty()) && !ink.can_redo()) || busy.get()
                         title=move || i18n.t("studio.redo_title", "Redo (Ctrl+Y)")
                         on:click=move |_| on_redo.run(())
                     >
@@ -6650,6 +6880,7 @@ pub fn DocumentStudio(
                         type="button"
                         class=move || {
                             if dirty_order.get()
+                                || ink.is_unsaved()
                                 || tab.with(|t| {
                                     t.dirty || t.original_path.contains("paperbat-session-")
                                 })
@@ -6666,6 +6897,7 @@ pub fn DocumentStudio(
                         {svg_icon(IC_SAVE, 13, "currentColor")}
                         " " {move || {
                             if dirty_order.get()
+                                || ink.is_unsaved()
                                 || tab.with(|t| {
                                     t.dirty || t.original_path.contains("paperbat-session-")
                                 })
@@ -8162,7 +8394,7 @@ pub fn DocumentStudio(
 
                     // Interactive Tool Action Banner
                     <Show when=move || quick_mode.get() != QuickMode::Select>
-                        <div class="active-mode-banner">
+                        <div class="active-mode-banner" data-keeps-ink="true">
                             {move || match quick_mode.get() {
                                 QuickMode::EditContent => {
                                     view! {
@@ -8368,24 +8600,43 @@ pub fn DocumentStudio(
                                 }.into_any(),
                                 QuickMode::Draw => view! {
                                     <>
-                                        <span>{move || i18n.tf("studio.draw_hint", "Draw directly on page ({count} strokes):", &[("count", &ink_strokes.with(Vec::len).to_string())])}</span>
+                                        <span>{move || i18n.tf("studio.draw_hint", "Draw directly on page ({count} strokes):", &[("count", &ink.pending_count(&tab.with(|t| t.id.clone())).to_string())])}</span>
                                         {TEXT_COLORS.iter().copied().map(|c| {
                                             view! {
                                                 <button
                                                     type="button"
-                                                    on:click=move |_| set_ink_color.set(c)
-                                                    style=move || format!(
-                                                        "width:20px;height:20px;border-radius:50%;background:{};border:{};cursor:pointer",
-                                                        c.css,
-                                                        if ink_color.get().css == c.css { "2px solid var(--blue)" } else { "2px solid transparent" }
-                                                    )
+                                                    class=move || if !ink.eraser.get() && ink.color.get() == c.rgb { "ink-swatch active" } else { "ink-swatch" }
+                                                    style=format!("background:{}", c.css)
+                                                    on:click=move |_| ink.pick_color(c.rgb)
                                                 />
+                                            }
+                                        }).collect_view()}
+                                        <span class="ink-separator"></span>
+                                        {INK_WIDTHS.iter().copied().map(|w| {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class=move || if !ink.eraser.get() && ink.width.get() == w { "ink-width active" } else { "ink-width" }
+                                                    title=move || format!("{}: {w} pt", i18n.t("studio.ink_width", "Line width"))
+                                                    on:click=move |_| ink.pick_width(w)
+                                                >
+                                                    <span style=format!("width:{0}px;height:{0}px", (w * 2.4).max(3.0))></span>
+                                                </button>
                                             }
                                         }).collect_view()}
                                         <button
                                             type="button"
+                                            class=move || if ink.eraser.get() { "btn btn-primary" } else { "btn" }
+                                            title=move || i18n.t("studio.eraser_hint", "Erase whole strokes. A pen also erases with its other end or while you hold its side button.")
+                                            on:click=move |_| ink.eraser.update(|on| *on = !*on)
+                                        >
+                                            {svg_icon(IC_ERASER, 13, "currentColor")}
+                                            " " {move || i18n.t("studio.eraser", "Eraser")}
+                                        </button>
+                                        <button
+                                            type="button"
                                             class="btn"
-                                            on:click=move |_| set_ink_strokes.set(Vec::new())
+                                            on:click=move |_| ink.clear_pending(&ink_target().0)
                                         >
                                             {move || i18n.t("studio.clear_ink", "Clear Ink")}
                                         </button>
@@ -8580,7 +8831,7 @@ pub fn DocumentStudio(
                                     && m != QuickMode::Hand
                                     && m != QuickMode::CertSign
                                     && (m != QuickMode::Sign || pending_sig.with(Option::is_some))
-                                    && (m != QuickMode::Draw || !ink_strokes.with(Vec::is_empty))
+                                    && (m != QuickMode::Draw || ink.pending_count(&tab.with(|t| t.id.clone())) > 0)
                             }>
                                 <button
                                     type="button"
@@ -8607,7 +8858,6 @@ pub fn DocumentStudio(
                                     set_pending_insert_image.set(None);
                                     set_pending_insert_image_preview.set(None);
                                     set_pending_insert_image_aspect.set(None);
-                                    set_ink_strokes.set(Vec::new());
                                 }
                             >
                                 {move || i18n.t("common.done", "Done")}
@@ -8759,14 +9009,7 @@ pub fn DocumentStudio(
                                     {render_list.into_iter().map(|(idx, pitem)| {
                                         let src_page = pitem.source_page;
                                         let rot_delta = pitem.rotate_delta;
-                                        let (raw_w, raw_h) = meta_pages
-                                            .iter()
-                                            .find(|mp| mp.page_number == src_page)
-                                            .map(|mp| (mp.width_pt.max(120.0), mp.height_pt.max(120.0)))
-                                            .unwrap_or((595.28, 841.89));
-                                        // inspect_pdf already returns displayed (rotated) dimensions; only swap for unsaved UI rotation.
-                                        let swap = (rot_delta % 180).abs() == 90;
-                                        let (base_w, base_h) = if swap { (raw_h, raw_w) } else { (raw_w, raw_h) };
+                                        let (base_w, base_h) = page_display_size(&meta_pages, &pitem);
                                         let is_active_page = move || active_index.get() == idx;
                                         let stage_id = format!("pdf-page-stage-{idx}");
 
@@ -8789,6 +9032,7 @@ pub fn DocumentStudio(
                                                         rendered_px,
                                                     );
                                                     let cursor = match quick_mode.get() {
+                                                        QuickMode::Draw if ink.eraser.get() => ERASER_CURSOR,
                                                         QuickMode::Hand => "grab",
                                                         QuickMode::Text | QuickMode::Comment | QuickMode::Draw => "crosshair",
                                                         _ => "default",
@@ -8799,11 +9043,17 @@ pub fn DocumentStudio(
                                                     if !is_active_page() {
                                                         set_active_index.set(idx);
                                                     }
-                                                    on_stage_pointer_down(ev, src_page);
+                                                    on_stage_pointer_down(ev, (idx, src_page, (base_w, base_h)));
                                                 }
                                                 on:pointermove=on_stage_pointer_move
                                                 on:pointerup=on_stage_pointer_up
                                                 on:pointercancel=on_stage_pointer_up
+                                                on:contextmenu=move |ev: leptos::ev::MouseEvent| {
+                                                    // The side button of a pen erases and must not open a menu.
+                                                    if quick_mode.get_untracked() == QuickMode::Draw {
+                                                        ev.prevent_default();
+                                                    }
+                                                }
                                             >
                                                 {move || {
                                                     if let Some(pimg) = rendered_pages.with(|m| m.get(&src_page).cloned()) {
@@ -8835,44 +9085,17 @@ pub fn DocumentStudio(
                                                     }
                                                 }}
 
-                                                // Freehand vector ink live preview (point-scaled to match PDF stroke width 2.6pt).
-                                                // Every page shows its own strokes, also while another page is active.
-                                                <Show when=move || {
-                                                    quick_mode.get() == QuickMode::Draw
-                                                        && ink_strokes.with(|list| list.iter().any(|s| s.page == src_page))
-                                                }>
-                                                    <svg
-                                                        viewBox=format!("0 0 {base_w:.2} {base_h:.2}")
-                                                        style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"
-                                                    >
-                                                        {move || {
-                                                            let stroke_col = ink_color.get().css;
-                                                            ink_strokes
-                                                                .get()
-                                                                .into_iter()
-                                                                .filter(|stroke| stroke.page == src_page)
-                                                                .map(|stroke| {
-                                                                    let pts = stroke
-                                                                        .points
-                                                                        .into_iter()
-                                                                        .map(|p| format!("{:.2},{:.2}", p.x * base_w, p.y * base_h))
-                                                                        .collect::<Vec<_>>()
-                                                                        .join(" ");
-                                                                    view! {
-                                                                        <polyline
-                                                                            fill="none"
-                                                                            stroke=stroke_col
-                                                                            stroke-width="2.6"
-                                                                            stroke-linecap="round"
-                                                                            stroke-linejoin="round"
-                                                                            points=pts
-                                                                        />
-                                                                    }
-                                                                })
-                                                                .collect_view()
-                                                        }}
-                                                    </svg>
-                                                </Show>
+                                                // Ink that is not part of the page image yet, see `InkSession::repaint`.
+                                                <canvas
+                                                    class="pdf-ink-canvas"
+                                                    width="1"
+                                                    height="1"
+                                                    style=move || if invert_page_dark.get() {
+                                                        "filter:invert(0.92) hue-rotate(180deg);"
+                                                    } else {
+                                                        ""
+                                                    }
+                                                ></canvas>
 
                                                 // Active-page interactive overlays (text selection, edit boxes, draw, sign, etc.)
                                                 <Show when=is_active_page>
@@ -9631,11 +9854,12 @@ pub fn DocumentStudio(
                                                                 } else {
                                                                     annot.subtype.clone()
                                                                 };
-                                                                // Highlights/underlines/strikeouts are painted into the page content;
-                                                                // their marker box must not swallow text-selection drags.
+                                                                // Highlights/underlines/strikeouts are painted into the page content, and
+                                                                // handwriting can span the page: their marker box must not swallow
+                                                                // text-selection drags.
                                                                 let passive = matches!(
                                                                     annot.subtype.as_str(),
-                                                                    "Highlight" | "Underline" | "StrikeOut"
+                                                                    "Highlight" | "Underline" | "StrikeOut" | "Ink"
                                                                 );
                                                                 let style_str = format!(
                                                                     "left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%;",
@@ -12030,34 +12254,55 @@ mod freehand_draw_tests {
 
     #[test]
     fn pen_draws_and_fingers_scroll_once_a_pen_was_used() {
-        let classify = classify_draw_pointer;
-        assert_eq!(classify("pen", 0, false, false), DrawPointer::Draw);
-        assert_eq!(classify("pen", 0, true, true), DrawPointer::Draw);
-        assert_eq!(classify("touch", 0, false, false), DrawPointer::Draw);
-        assert_eq!(classify("touch", 0, true, false), DrawPointer::Pan);
-        assert_eq!(classify("touch", 0, true, true), DrawPointer::Ignore);
+        let classify = |kind, used, active| classify_draw_pointer(kind, 0, 1, false, used, active);
+        assert_eq!(classify("pen", false, false), DrawPointer::Draw);
+        assert_eq!(classify("pen", true, true), DrawPointer::Draw);
+        assert_eq!(classify("touch", false, false), DrawPointer::Draw);
+        assert_eq!(classify("touch", true, false), DrawPointer::Pan);
+        assert_eq!(classify("touch", true, true), DrawPointer::Ignore);
     }
 
     #[test]
     fn only_the_left_mouse_button_draws() {
-        assert_eq!(
-            classify_draw_pointer("mouse", 0, true, true),
-            DrawPointer::Draw
-        );
-        assert_eq!(
-            classify_draw_pointer("mouse", 2, false, false),
-            DrawPointer::Ignore
-        );
+        let classify =
+            |button, buttons| classify_draw_pointer("mouse", button, buttons, false, true, true);
+        assert_eq!(classify(0, 1), DrawPointer::Draw);
+        assert_eq!(classify(2, 2), DrawPointer::Ignore);
     }
 
     #[test]
-    fn strokes_are_applied_to_every_page_they_were_drawn_on() {
-        let stroke = |page| InkStroke {
-            page,
-            points: Vec::new(),
+    fn a_pen_erases_with_its_other_end_and_its_side_button() {
+        let classify =
+            |button, buttons| classify_draw_pointer("pen", button, buttons, false, true, true);
+        assert_eq!(classify(5, 32), DrawPointer::Erase);
+        assert_eq!(classify(2, 2), DrawPointer::Erase);
+        // Side button pressed first, tip down afterwards.
+        assert_eq!(classify(0, 3), DrawPointer::Erase);
+    }
+
+    #[test]
+    fn the_selected_eraser_applies_to_every_drawing_device() {
+        let classify = |kind, used| classify_draw_pointer(kind, 0, 1, true, used, false);
+        assert_eq!(classify("pen", true), DrawPointer::Erase);
+        assert_eq!(classify("mouse", true), DrawPointer::Erase);
+        assert_eq!(classify("touch", false), DrawPointer::Erase);
+        assert_eq!(classify("touch", true), DrawPointer::Pan);
+    }
+
+    #[test]
+    fn a_finger_scrolls_by_its_way_and_keeps_its_speed() {
+        let mut pan = FingerPan {
+            pointer_id: 1,
+            x: 100.0,
+            y: 500.0,
+            time: 0.0,
+            vx: 0.0,
+            vy: 0.0,
         };
-        let pages = inked_pages(&[stroke(3), stroke(1), stroke(3), stroke(2)]);
-        assert_eq!(pages, vec![3, 1, 2]);
-        assert!(inked_pages(&[]).is_empty());
+        for i in 1..=20 {
+            let (dx, dy) = pan.move_to(100.0, 500.0 - 8.0 * f64::from(i), 8.0 * f64::from(i));
+            assert!(dx.abs() < 1e-9 && (dy - 8.0).abs() < 1e-9);
+        }
+        assert!((pan.vy - 1.0).abs() < 0.01);
     }
 }

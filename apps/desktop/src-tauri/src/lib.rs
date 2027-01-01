@@ -18,27 +18,26 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pdf_core::{
     AddTextOptions, AppearanceLabels, BookmarkItem, CertSignOptions, CompressOptions,
     CompressPreset, CompressionReport, CropMargins, DocumentAnnotation, FormFieldInfo,
-    HeaderFooterConfig, ImageExportFormat, InsertDestination, InsertFileInfo, InsertSource,
-    NewIdentity, NormPoint, NormalizedRect, OcrResult, OcrRunOptions, OcrStatus,
+    HeaderFooterConfig, ImageExportFormat, InkStroke, InkStrokeRef, InsertDestination,
+    InsertFileInfo, InsertSource, NewIdentity, NormalizedRect, OcrResult, OcrRunOptions, OcrStatus,
     PageEditableContent, PageTransform, PdfError, PdfMetadata, PdfRenderCache, PdfSummary,
     PreflightReport, RedactPreset, RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo,
-    SigningIdentity, SigningIdentityInfo, SigningTime, SystemFontFamily, TemplateKind,
-    TextEditStyle, TextMarkupKind, add_freehand_ink, add_header_footer_bates, add_highlight_rect,
+    SigningIdentity, SigningIdentityInfo, SigningTime, StoredInkStroke, SystemFontFamily,
+    TemplateKind, TextEditStyle, TextMarkupKind, add_header_footer_bates, add_highlight_rect,
     add_redact_rect, add_stamp, add_sticky_note, add_text_annotation_rich, add_text_highlight,
     add_text_markup, add_watermark, burst_pdf, compare_pdfs, compress_pdf, create_identity_pkcs12,
     create_sample_pdf, create_template_pdf_localized, crop_page_to_rect, crop_pages,
-    delete_annotation, delete_pdf_image, docx_to_pdf, edit_text_block_styled,
+    delete_annotation, delete_pdf_image, docx_to_pdf, edit_ink, edit_text_block_styled,
     export_pages_to_images, export_to_docx, export_to_html, export_to_markdown,
     extract_signature_image, extract_text, fill_form_fields, find_and_replace_text, images_to_pdf,
     insert_blank_page, insert_image_on_page, insert_pages_from_files, inspect_page_elements,
     inspect_pdf, inspect_pdf_unlocked, inspect_signatures, list_annotations, list_bookmarks,
-    list_form_fields, list_system_fonts, merge_pdfs, ocr_pdf_with_progress, ocr_status,
-    parse_page_ranges, preflight_audit, probe_insert_file, protect_pdf, read_image_preview_png,
-    redact_text_patterns, reorder_and_transform, replace_pdf_image, rotate_pdf_image,
-    sanitize_metadata, search_text,
-    set_bookmarks, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
-    stamp_signature_png_pages, summarize_pdf, unlock_pdf, update_annotation, update_metadata,
-    write_identity_file,
+    list_form_fields, list_ink_strokes, list_system_fonts, merge_pdfs, ocr_pdf_with_progress,
+    ocr_status, parse_page_ranges, preflight_audit, probe_insert_file, protect_pdf,
+    read_image_preview_png, redact_text_patterns, reorder_and_transform, replace_pdf_image,
+    rotate_pdf_image, sanitize_metadata, search_text, set_bookmarks, sign_pdf_with_certificate,
+    split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
+    update_annotation, update_metadata, write_identity_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1087,23 +1086,22 @@ async fn cmd_delete_annotation(
 }
 
 #[tauri::command]
-async fn cmd_add_freehand_ink(
+async fn cmd_list_ink_strokes(path: String) -> Result<Vec<StoredInkStroke>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_ink_strokes(&PathBuf::from(path)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_edit_ink(
     input: String,
-    page: u32,
-    strokes: Vec<Vec<NormPoint>>,
-    stroke_width: f32,
-    color: RgbColor,
+    erase: Vec<InkStrokeRef>,
+    add: Vec<InkStroke>,
     output: String,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        add_freehand_ink(
-            &PathBuf::from(input),
-            page,
-            &strokes,
-            stroke_width,
-            color,
-            &PathBuf::from(output),
-        )
+        edit_ink(&PathBuf::from(input), &erase, &add, &PathBuf::from(output))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2196,7 +2194,8 @@ pub fn run() {
             cmd_list_annotations,
             cmd_update_annotation,
             cmd_delete_annotation,
-            cmd_add_freehand_ink,
+            cmd_list_ink_strokes,
+            cmd_edit_ink,
             cmd_crop_pages,
             cmd_add_header_footer_bates,
             cmd_sanitize_metadata,

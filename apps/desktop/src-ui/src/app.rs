@@ -6,6 +6,7 @@ use crate::components::pdf_spaces_view::PdfSpacesView;
 use crate::components::settings_modal::SettingsModal;
 use crate::i18n::{CUSTOM_CODE, I18n};
 use crate::icons::*;
+use crate::ink::{self, InkSession};
 use crate::tauri_api::{
     self, DesktopSettings, format_bytes, listen_tauri_event, now_hhmm, set_document_theme,
     storage_get, storage_remove, storage_set,
@@ -334,6 +335,100 @@ fn blocks_update(tab: &OpenTab) -> bool {
     tab_has_unsaved(tab)
 }
 
+/// Status line after an applied edit, with a warning when it breaks a digital signature.
+async fn edit_status(i18n: I18n, path: &str, label: &str) -> StatusMsg {
+    let breaks_signature = tauri_api::inspect_signatures(path).await.is_ok_and(|list| {
+        list.iter()
+            .any(|s| s.signed && s.integrity_status == "modified_after_signing")
+    });
+    if breaks_signature {
+        StatusMsg {
+            kind: StatusKind::Err,
+            text: i18n.tf(
+                "status.signature_broken",
+                "{label} - this change invalidates the digital signature in this file. Ctrl+Z to undo.",
+                &[("label", label)],
+            ),
+        }
+    } else {
+        StatusMsg {
+            kind: StatusKind::Ok,
+            text: i18n.tf(
+                "status.edit_hint",
+                "{label} - Ctrl+Z to Undo · Ctrl+S to Save",
+                &[("label", label)],
+            ),
+        }
+    }
+}
+
+/// Tools read the working file when their button is clicked, and their result is dropped if that
+/// file has changed since. So a click on a button outside the page first writes the waiting ink
+/// and goes through afterwards.
+fn hold_clicks_while_ink_waits<F>(ink: InkSession, flush_ink: impl Fn() -> F + 'static)
+where
+    F: Future<Output = bool> + 'static,
+{
+    let holding = StoredValue::new(false);
+    let replaying = StoredValue::new(false);
+    let button_of = |el: web_sys::Element| {
+        el.closest("button")
+            .ok()
+            .flatten()
+            .and_then(|b| b.dyn_into::<web_sys::HtmlElement>().ok())
+    };
+    let on_click = wasm_bindgen::closure::Closure::<dyn Fn(web_sys::MouseEvent)>::new(
+        move |ev: web_sys::MouseEvent| {
+            if replaying.get_value() || !ink.is_unsaved_untracked() || ink.is_edit_running() {
+                return;
+            }
+            let Some(button) = ev
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                .and_then(button_of)
+                .filter(|b| matches!(b.closest(".viewer-scroll, [data-keeps-ink]"), Ok(None)))
+            else {
+                return;
+            };
+            ev.stop_immediate_propagation();
+            ev.prevent_default();
+            if holding.get_value() {
+                return;
+            }
+            holding.set_value(true);
+            let (x, y) = (ev.client_x() as f32, ev.client_y() as f32);
+            let written = flush_ink();
+            wasm_bindgen_futures::spawn_local(async move {
+                written.await;
+                holding.set_value(false);
+                // A list that was rendered again has a new button in the same place.
+                let button = if button.is_connected() {
+                    Some(button)
+                } else {
+                    web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.element_from_point(x, y))
+                        .and_then(button_of)
+                };
+                if let Some(button) = button {
+                    replaying.set_value(true);
+                    button.click();
+                    replaying.set_value(false);
+                }
+            });
+        },
+    );
+    if let Some(win) = web_sys::window() {
+        let _ = win.add_event_listener_with_callback_and_bool(
+            "click",
+            on_click.as_ref().unchecked_ref(),
+            true,
+        );
+    }
+    // The app lives as long as its window.
+    on_click.forget();
+}
+
 /// Send Cmd+`key` to whatever has the focus, as if it had been typed.
 fn replay_shortcut(key: &str, shift: bool) {
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
@@ -584,6 +679,7 @@ pub fn App() -> impl IntoView {
     provide_context(i18n);
     let locale_input_ref = NodeRef::<leptos::html::Input>::new();
     let (tabs, set_tabs) = signal::<Vec<OpenTab>>(Vec::new());
+    let ink = InkSession::new();
     let (active_tab_id, set_active_tab_id) = signal::<String>("home".to_string());
     let (recent_files, set_recent_files) = signal::<Vec<RecentFileEntry>>(load_recents());
     let (theme, set_theme) = signal::<String>(load_theme());
@@ -688,7 +784,7 @@ pub fn App() -> impl IntoView {
 
     // Sync unsaved state to native shell so window close warns instead of losing edits.
     Effect::new(move |_| {
-        let dirty = tabs.with(|list| list.iter().any(tab_has_unsaved));
+        let dirty = tabs.with(|list| list.iter().any(tab_has_unsaved)) || ink.is_unsaved();
         wasm_bindgen_futures::spawn_local(async move {
             tauri_api::set_unsaved_state(dirty).await;
         });
@@ -1125,6 +1221,33 @@ pub fn App() -> impl IntoView {
         }
     });
 
+    // Write freehand ink that is still waiting to the working files. Everything that reads a
+    // working file (save, undo, close) runs this first.
+    let flush_ink = move || async move {
+        match ink::flush(ink, tabs, set_tabs).await {
+            Ok(None) => true,
+            Ok(Some(new_path)) => {
+                let label = i18n.t("studio.status.ink_applied", "Ink applied");
+                set_status.set(edit_status(i18n, &new_path, &label).await);
+                true
+            }
+            Err(err) => {
+                set_status.set(StatusMsg {
+                    kind: StatusKind::Err,
+                    text: err,
+                });
+                false
+            }
+        }
+    };
+    let commit_ink_cb = Callback::new(move |_: ()| {
+        wasm_bindgen_futures::spawn_local(async move {
+            ink.edit_finished().await;
+            flush_ink().await;
+        });
+    });
+    hold_clicks_while_ink_waits(ink, flush_ink);
+
     // Apply live edit -> route to originating tab only if its working file is unchanged (#139)
     let apply_edit_cb = Callback::new(move |edit: AppliedEdit| {
         let AppliedEdit {
@@ -1160,31 +1283,7 @@ pub fn App() -> impl IntoView {
                     if !applied {
                         return;
                     }
-                    let breaks_signature = tauri_api::inspect_signatures(&new_path)
-                        .await
-                        .is_ok_and(|list| {
-                            list.iter()
-                                .any(|s| s.signed && s.integrity_status == "modified_after_signing")
-                        });
-                    set_status.set(if breaks_signature {
-                        StatusMsg {
-                            kind: StatusKind::Err,
-                            text: i18n.tf(
-                                "status.signature_broken",
-                                "{label} - this change invalidates the digital signature in this file. Ctrl+Z to undo.",
-                                &[("label", &label)],
-                            ),
-                        }
-                    } else {
-                        StatusMsg {
-                            kind: StatusKind::Ok,
-                            text: i18n.tf(
-                                "status.edit_hint",
-                                "{label} - Ctrl+Z to Undo · Ctrl+S to Save",
-                                &[("label", &label)],
-                            ),
-                        }
-                    });
+                    set_status.set(edit_status(i18n, &new_path, &label).await);
                 }
                 Err(err) => set_status.set(StatusMsg {
                     kind: StatusKind::Err,
@@ -1312,16 +1411,21 @@ pub fn App() -> impl IntoView {
     );
 
     let undo_cb = Callback::new(move |_: ()| {
-        let cur_id = active_tab_id.get_untracked();
-        let target = tabs.with_untracked(|list| {
-            list.iter()
-                .find(|t| t.id == cur_id)
-                .and_then(|t| t.undo_stack.last().cloned())
-        });
-        let Some(prev_path) = target else {
+        // While drawing, undo takes back stroke by stroke.
+        if ink.undo_step() {
             return;
-        };
+        }
+        let cur_id = active_tab_id.get_untracked();
         wasm_bindgen_futures::spawn_local(async move {
+            flush_ink().await;
+            let target = tabs.with_untracked(|list| {
+                list.iter()
+                    .find(|t| t.id == cur_id)
+                    .and_then(|t| t.undo_stack.last().cloned())
+            });
+            let Some(prev_path) = target else {
+                return;
+            };
             if let Ok(meta) = tauri_api::inspect_pdf(&prev_path).await {
                 set_tabs.update(|list| {
                     if let Some(tab) = list.iter_mut().find(|t| t.id == cur_id)
@@ -1341,6 +1445,9 @@ pub fn App() -> impl IntoView {
     });
 
     let redo_cb = Callback::new(move |_: ()| {
+        if ink.redo_step() {
+            return;
+        }
         let cur_id = active_tab_id.get_untracked();
         let target = tabs.with_untracked(|list| {
             list.iter()
@@ -1375,6 +1482,9 @@ pub fn App() -> impl IntoView {
             return;
         }
         wasm_bindgen_futures::spawn_local(async move {
+            if !flush_ink().await {
+                return;
+            }
             match save_tab_to_disk(&cur_id, tabs, set_tabs).await {
                 Ok(SaveOutcome::Saved { name, .. }) => {
                     set_status.set(StatusMsg {
@@ -1393,19 +1503,22 @@ pub fn App() -> impl IntoView {
 
     let save_as_cb = Callback::new(move |_: ()| {
         let cur_id = active_tab_id.get_untracked();
-        let snapshot = tabs.with_untracked(|list| {
-            list.iter().find(|t| t.id == cur_id).map(|t| {
-                (
-                    t.meta.file_path.clone(),
-                    t.meta.file_name.clone(),
-                    t.pending_page_transforms.clone(),
-                )
-            })
-        });
-        let Some((mut working, name, pending_transforms)) = snapshot else {
-            return;
-        };
         wasm_bindgen_futures::spawn_local(async move {
+            if !flush_ink().await {
+                return;
+            }
+            let snapshot = tabs.with_untracked(|list| {
+                list.iter().find(|t| t.id == cur_id).map(|t| {
+                    (
+                        t.meta.file_path.clone(),
+                        t.meta.file_name.clone(),
+                        t.pending_page_transforms.clone(),
+                    )
+                })
+            });
+            let Some((mut working, name, pending_transforms)) = snapshot else {
+                return;
+            };
             let suggested = if name.to_ascii_lowercase().ends_with(".pdf") {
                 name
             } else {
@@ -1500,6 +1613,7 @@ pub fn App() -> impl IntoView {
     });
 
     let force_close_tab = move |id: String| {
+        ink.discard(&id);
         // A transient message naming this document must not outlive it.
         let closed = tabs.with_untracked(|list| {
             list.iter().find(|t| t.id == id).map(|t| {
@@ -1551,8 +1665,8 @@ pub fn App() -> impl IntoView {
     };
 
     let close_tab = move |id: String| {
-        let is_dirty =
-            tabs.with_untracked(|list| list.iter().any(|t| t.id == id && tab_has_unsaved(t)));
+        let is_dirty = ink.is_unsaved_in(&id)
+            || tabs.with_untracked(|list| list.iter().any(|t| t.id == id && tab_has_unsaved(t)));
         if is_dirty {
             set_pending_close_tab.set(Some(id));
         } else {
@@ -1567,6 +1681,10 @@ pub fn App() -> impl IntoView {
             return;
         }
         wasm_bindgen_futures::spawn_local(async move {
+            if !flush_ink().await {
+                set_pending_close_tab.set(None);
+                return;
+            }
             match save_tab_to_disk(&id, tabs, set_tabs).await {
                 Ok(SaveOutcome::Saved { name, .. }) => {
                     set_pending_close_tab.set(None);
@@ -1653,7 +1771,8 @@ pub fn App() -> impl IntoView {
     });
 
     let request_quit = move || {
-        let has_unsaved = tabs.with_untracked(|list| list.iter().any(tab_has_unsaved));
+        let has_unsaved = ink.is_unsaved_untracked()
+            || tabs.with_untracked(|list| list.iter().any(tab_has_unsaved));
         if has_unsaved {
             set_quit_confirm_open.set(true);
         } else {
@@ -1664,13 +1783,17 @@ pub fn App() -> impl IntoView {
     };
 
     let save_all_and_quit = move || {
-        let dirty_ids: Vec<String> = tabs.with_untracked(|list| {
-            list.iter()
-                .filter(|t| tab_has_unsaved(t))
-                .map(|t| t.id.clone())
-                .collect()
-        });
         wasm_bindgen_futures::spawn_local(async move {
+            if !flush_ink().await {
+                set_quit_confirm_open.try_set(false);
+                return;
+            }
+            let dirty_ids: Vec<String> = tabs.with_untracked(|list| {
+                list.iter()
+                    .filter(|t| tab_has_unsaved(t))
+                    .map(|t| t.id.clone())
+                    .collect()
+            });
             for id in dirty_ids {
                 match save_tab_to_disk(&id, tabs, set_tabs).await {
                     Ok(SaveOutcome::Saved { .. }) => {}
@@ -2630,6 +2753,8 @@ pub fn App() -> impl IntoView {
                         view! {
                             <DocumentStudio
                                 tab=tab_sig
+                                ink=ink
+                                on_commit_ink=commit_ink_cb
                                 home_prefs=home_prefs
                                 on_apply_edit=apply_edit_cb
                                 on_signed=signed_cb
