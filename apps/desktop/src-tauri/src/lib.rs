@@ -265,6 +265,9 @@ fn extract_pdf_args(args: &[String], base_dir: Option<&std::path::Path>) -> Vec<
         .collect()
 }
 
+#[cfg(target_os = "android")]
+fn show_main_window(_app: &tauri::AppHandle) {}
+
 #[cfg(not(target_os = "android"))]
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -2092,6 +2095,7 @@ pub fn run() {
                     {
                         api.prevent_close();
                         let _ = window.show();
+                        #[cfg(not(target_os = "android"))]
                         let _ = window.unminimize();
                         let _ = window.set_focus();
                         let _ = window.app_handle().emit("confirm-quit-unsaved", ());
