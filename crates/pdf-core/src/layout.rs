@@ -656,12 +656,12 @@ fn assemble_line(mut frags: Vec<&TextFragment>, assembly: LineAssembly) -> Strin
         return line.trim().to_string();
     }
 
-    // Producers that draw each glyph with its own show operator also draw the space as a
-    // glyph (calibre does). That space's advance can be narrower than the geometric gap
-    // threshold, so keep the drawn space fragments in reading order instead of discarding
-    // them and guessing from gaps.
+    // Producers that draw each glyph with its own show operator (calibre) and Bengali
+    // font fallback emit explicit space glyphs whose advances can be narrower than the
+    // geometric gap threshold. Keep those drawn space fragments in reading order.
+    let preserve_spaces = rtl || crate::fonts::contains_bengali(&joined);
     let has_explicit_space = frags.iter().any(|f| f.is_space);
-    let mut ordered = if rtl || has_explicit_space {
+    let mut ordered = if preserve_spaces || has_explicit_space {
         frags
     } else {
         non_space
