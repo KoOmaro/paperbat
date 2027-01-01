@@ -296,13 +296,19 @@ fn walk_name_tree(
     }
 }
 
+const MAX_DEST_DEPTH: u32 = 32;
+
 fn resolve_dest_page(
     doc: &Document,
     dest_obj: &Object,
     page_lookup: &HashMap<ObjectId, u32>,
     named_dests: &HashMap<String, Object>,
     total_pages: u32,
+    depth: u32,
 ) -> Option<u32> {
+    if depth >= MAX_DEST_DEPTH {
+        return None;
+    }
     let resolved = resolve_obj(doc, dest_obj)?;
     match resolved {
         Object::Array(arr) => {
@@ -317,17 +323,31 @@ fn resolve_dest_page(
         }
         Object::Dictionary(d) => {
             let inner = d.get(b"D").ok()?;
-            resolve_dest_page(doc, inner, page_lookup, named_dests, total_pages)
+            resolve_dest_page(doc, inner, page_lookup, named_dests, total_pages, depth + 1)
         }
         Object::String(bytes, _) => {
             let key = decode_pdf_string(bytes);
             let target = named_dests.get(&key)?;
-            resolve_dest_page(doc, target, page_lookup, named_dests, total_pages)
+            resolve_dest_page(
+                doc,
+                target,
+                page_lookup,
+                named_dests,
+                total_pages,
+                depth + 1,
+            )
         }
         Object::Name(name) => {
             let key = String::from_utf8_lossy(name).to_string();
             let target = named_dests.get(&key)?;
-            resolve_dest_page(doc, target, page_lookup, named_dests, total_pages)
+            resolve_dest_page(
+                doc,
+                target,
+                page_lookup,
+                named_dests,
+                total_pages,
+                depth + 1,
+            )
         }
         _ => None,
     }
@@ -369,7 +389,7 @@ fn walk_outline_node(
         let page_number = dict
             .get(b"Dest")
             .ok()
-            .and_then(|d| resolve_dest_page(doc, d, page_lookup, named_dests, total_pages))
+            .and_then(|d| resolve_dest_page(doc, d, page_lookup, named_dests, total_pages, 0))
             .or_else(|| {
                 let action = dict.get(b"A").ok().and_then(|a| resolve_dict(doc, a))?;
                 // Only GoTo targets this document. Keep accepting a missing /S as in merge.
@@ -379,7 +399,7 @@ fn walk_outline_node(
                     return None;
                 }
                 let d_obj = action.get(b"D").ok()?;
-                resolve_dest_page(doc, d_obj, page_lookup, named_dests, total_pages)
+                resolve_dest_page(doc, d_obj, page_lookup, named_dests, total_pages, 0)
             });
 
         items.push(BookmarkItem {
@@ -2488,7 +2508,7 @@ fn validate_pdfa_doc(doc: &Document, level: PdfALevel) -> PdfAReport {
 
 /// Validate a PDF document against core ISO 19005 PDF/A-1b, PDF/A-2b, or PDF/A-3b rules.
 pub fn validate_pdfa(path: &Path, level: PdfALevel) -> Result<PdfAReport> {
-    let doc = crate::load::document(path)?;
+    let doc = crate::load::document_raw(path)?;
     Ok(validate_pdfa_doc(&doc, level))
 }
 
@@ -2514,7 +2534,7 @@ pub fn convert_to_pdfa(
     output_condition: Option<&str>,
     output: &Path,
 ) -> Result<PdfAConversionReport> {
-    let mut doc = crate::load::document(input)?;
+    let mut doc = crate::load::document_raw(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::InvalidInput(
             "Cannot convert an encrypted PDF to PDF/A; unlock it first.".into(),
@@ -2743,7 +2763,7 @@ pub fn preflight_audit_with_profile(
     profile: PreflightProfile,
 ) -> Result<PreflightReport> {
     let file_size_bytes = std::fs::metadata(path)?.len();
-    let doc = crate::load::document(path)?;
+    let doc = crate::load::document_raw(path)?;
     let pdf_version = doc.version.clone();
     let encrypted = doc.is_encrypted();
     let pages = doc.get_pages();

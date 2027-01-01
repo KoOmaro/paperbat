@@ -9,8 +9,22 @@ use std::path::Path;
 /// The MCP server may apply a smaller per-server limit before calling into this loader.
 pub const MAX_PDF_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
-pub(crate) fn document(path: &Path) -> lopdf::Result<Document> {
+pub(crate) fn document_raw(path: &Path) -> lopdf::Result<Document> {
     Document::load_mem(&read(path)?)
+}
+
+pub(crate) fn document(path: &Path) -> crate::Result<Document> {
+    let mut doc = match document_raw(path) {
+        Ok(d) => d,
+        Err(lopdf::Error::InvalidPassword | lopdf::Error::Decryption(_)) => {
+            return Err(crate::PdfError::PasswordRequired);
+        }
+        Err(e) => return Err(crate::PdfError::Lopdf(e)),
+    };
+    if doc.is_encrypted() && doc.decrypt("").is_err() {
+        return Err(crate::PdfError::PasswordRequired);
+    }
+    Ok(doc)
 }
 
 pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {

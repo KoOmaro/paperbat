@@ -520,7 +520,7 @@ struct DocxStyle {
 
 fn parse_hex_color(val: &str) -> Option<(f32, f32, f32)> {
     let v = val.trim().trim_start_matches('#');
-    if v.len() != 6 || v.eq_ignore_ascii_case("auto") {
+    if v.len() != 6 || !v.is_ascii() || v.eq_ignore_ascii_case("auto") {
         return None;
     }
     let r = u8::from_str_radix(&v[0..2], 16).ok()?;
@@ -554,7 +554,7 @@ fn parse_docx_styles(xml: &str) -> std::collections::HashMap<String, DocxStyle> 
                 xml_inner(block, "w:pPr")
                     .and_then(|ppr| xml_val(ppr, "w:outlineLvl"))
                     .and_then(|v| v.parse::<u8>().ok())
-                    .map(|lvl| lvl + 1)
+                    .map(|lvl| lvl.saturating_add(1))
                     .filter(|n| (1..=6).contains(n))
             });
         let ppr = xml_inner(block, "w:pPr").unwrap_or("");
@@ -911,8 +911,18 @@ fn parse_docx_paragraph(
                     }
                     _ => cursor = &cursor[at + 4..],
                 }
+            } else if Some(at) == tab_at {
+                let next = cursor[at..]
+                    .find('>')
+                    .map(|gt| at + gt + 1)
+                    .unwrap_or(at + 6);
+                cursor = &cursor[next..];
             } else {
-                cursor = &cursor[at + 6..];
+                let next = cursor[at..]
+                    .find('>')
+                    .map(|gt| at + gt + 1)
+                    .unwrap_or(at + 5);
+                cursor = &cursor[next..];
             }
         }
     }
@@ -1670,7 +1680,10 @@ impl DocxRenderer {
                     } else {
                         *self.counters.get(&(num_id, lvl)).unwrap_or(&1)
                     };
-                    out = out.replace(&format!("%{}", lvl + 1), &format_list_number(&fmt, value));
+                    out = out.replace(
+                        &format!("%{}", u16::from(lvl) + 1),
+                        &format_list_number(&fmt, value),
+                    );
                 }
                 out
             } else {

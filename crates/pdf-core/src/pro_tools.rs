@@ -627,20 +627,24 @@ pub fn sanitize_pdf_deep(input: &Path, output: &Path) -> Result<SanitizeReport> 
                     report.piece_info_removed += 1;
                 }
             }
-            if let Ok(names_obj) = cat.get(b"Names") {
-                names_ref = names_obj.as_reference().ok();
-            } else if let Ok(names_dict) = cat.get_mut(b"Names").and_then(Object::as_dict_mut) {
-                if let Some(ef) = names_dict.remove(b"EmbeddedFiles") {
-                    if let Ok(id) = ef.as_reference() {
-                        to_remove_objs.push(id);
+            if let Ok(names_obj) = cat.get_mut(b"Names") {
+                match names_obj {
+                    Object::Reference(id) => names_ref = Some(*id),
+                    Object::Dictionary(names_dict) => {
+                        if let Some(ef) = names_dict.remove(b"EmbeddedFiles") {
+                            if let Ok(id) = ef.as_reference() {
+                                to_remove_objs.push(id);
+                            }
+                            report.embedded_files_removed += 1;
+                        }
+                        if let Some(js) = names_dict.remove(b"JavaScript") {
+                            if let Ok(id) = js.as_reference() {
+                                to_remove_objs.push(id);
+                            }
+                            report.javascript_removed += 1;
+                        }
                     }
-                    report.embedded_files_removed += 1;
-                }
-                if let Some(js) = names_dict.remove(b"JavaScript") {
-                    if let Ok(id) = js.as_reference() {
-                        to_remove_objs.push(id);
-                    }
-                    report.javascript_removed += 1;
+                    _ => {}
                 }
             }
         }

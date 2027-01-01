@@ -283,7 +283,8 @@ impl Scrubber<'_> {
                     }
                     let metrics = fonts.get(&st.font).unwrap_or(&default_font);
                     let (bbox, advance) = text_extent(&op, encodings.get(&st.font), metrics, &st);
-                    let hit = overlaps_any(&self.regions, transformed_bbox(mat_mul(st.ctm, tm), bbox));
+                    let hit =
+                        overlaps_any(&self.regions, transformed_bbox(mat_mul(st.ctm, tm), bbox));
                     tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, advance, 0.0]);
                     if hit {
                         changed = true;
@@ -832,7 +833,7 @@ pub fn add_redact_rect(
     rect: NormalizedRect,
     output: &Path,
 ) -> Result<()> {
-    let mut doc = crate::load::document(input)?;
+    let mut doc = crate::load::document_raw(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::InvalidInput(
             "Document is password-protected; unlock it before redacting".into(),
@@ -962,9 +963,7 @@ fn find_credit_cards(s: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if !bytes[i].is_ascii_digit()
-            || (i > 0 && bytes[i - 1].is_ascii_alphanumeric())
-        {
+        if !bytes[i].is_ascii_digit() || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
             i += 1;
             continue;
         }
@@ -977,7 +976,11 @@ fn find_credit_cards(s: &str) -> Vec<(usize, usize)> {
                 digits.push(b - b'0');
                 prev_sep = false;
                 j += 1;
-            } else if matches!(b, b' ' | b'-') && !prev_sep && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+            } else if matches!(b, b' ' | b'-')
+                && !prev_sep
+                && j + 1 < bytes.len()
+                && bytes[j + 1].is_ascii_digit()
+            {
                 prev_sep = true;
                 j += 1;
             } else {
@@ -1125,7 +1128,9 @@ fn find_phones(s: &str, excluded: &[(usize, usize)]) -> Vec<(usize, usize)> {
             && (10..=15).contains(&digit_count)
             && (has_sep || has_plus)
             && !excluded.iter().any(|&ex| ranges_overlap(ex, range))
-            && !out.iter().any(|&ex: &(usize, usize)| ranges_overlap(ex, range))
+            && !out
+                .iter()
+                .any(|&ex: &(usize, usize)| ranges_overlap(ex, range))
         {
             out.push(range);
             i = end.max(i + 1);
@@ -1284,7 +1289,7 @@ pub fn redact_text_patterns(
         ));
     }
 
-    let mut doc = crate::load::document(input)?;
+    let mut doc = crate::load::document_raw(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::InvalidInput(
             "Document is password-protected; unlock it before redacting".into(),
