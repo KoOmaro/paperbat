@@ -15,15 +15,15 @@ use pdf_core::{
     create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized, crop_pages,
     delete_bookmark, docx_to_pdf, edit_text_block_styled, export_pages_to_images,
     export_tables_to_csv, export_tables_to_xlsx, export_to_docx, export_to_html,
-    export_to_markdown, extract_signature_image, extract_tables, extract_text, fill_form_fields,
-    find_and_replace_text, flatten_pdf, images_to_pdf, insert_blank_page, insert_file_pages_after,
-    insert_image_on_page, inspect_page_elements, inspect_pdf, inspect_signatures, list_bookmarks,
-    list_form_fields, measure_on_page, merge_pdfs, ocr_pdf_with_options,
-    ocr_status_with_models_dir, parse_page_ranges, preflight_audit_with_profile,
-    protect_pdf_with_permissions, redact_text_patterns, reorder_and_transform, resize_pages,
-    rotate_pages, sanitize_pdf_deep, search_local_index, search_text, sign_pdf_with_certificate,
-    split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
-    validate_pdfa, write_identity_file,
+    export_to_markdown, extract_ocr_suspects, extract_signature_image, extract_tables,
+    extract_text, fill_form_fields, find_and_replace_text, flatten_pdf, images_to_pdf,
+    insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_page_elements,
+    inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields, measure_on_page, merge_pdfs,
+    ocr_confidence_summary, ocr_pdf_with_options, ocr_status_with_models_dir, parse_page_ranges,
+    preflight_audit_with_profile, protect_pdf_with_permissions, redact_text_patterns,
+    reorder_and_transform, resize_pages, rotate_pages, sanitize_pdf_deep, search_local_index,
+    search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
+    stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa, write_identity_file,
 };
 use pdf_core::{DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrRunOptions, RECOGNITION_MODEL_FILE};
 use std::collections::HashMap;
@@ -470,6 +470,12 @@ enum Commands {
         /// Correct upside-down lines with the PP-OCR orientation model (ppocr engine)
         #[arg(long)]
         detect_orientation: bool,
+        /// Flag OCR words below this confidence percentage (0..100) as suspects
+        #[arg(long, default_value_t = 75.0)]
+        min_confidence: f32,
+        /// Print a confidence summary and suspect word list after OCR
+        #[arg(long)]
+        show_suspects: bool,
         #[arg(long)]
         json: bool,
         /// List installed OCR engines and their languages, then exit
@@ -2147,6 +2153,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             force,
             models,
             detect_orientation,
+            min_confidence,
+            show_suspects,
             json,
             status,
         } => {
@@ -2225,6 +2233,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|o| format!(" -> {}", o.display()))
                         .unwrap_or_default()
                 );
+                if show_suspects {
+                    let summary = ocr_confidence_summary(&res, min_confidence);
+                    let avg = summary
+                        .average_confidence_pct
+                        .map(|v| format!("{v:.1}%"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    println!(
+                        "Confidence: avg {avg} | scored {} | unscored {} | suspects (<{:.0}%): {}",
+                        summary.scored_words,
+                        summary.unscored_words,
+                        summary.threshold_pct,
+                        summary.suspect_count
+                    );
+                    for s in extract_ocr_suspects(&res, min_confidence) {
+                        println!(
+                            "  p.{} [{:.1}%] '{}' @ ({:.3},{:.3},{:.3}x{:.3})",
+                            s.page, s.confidence_pct, s.text, s.x, s.y, s.width, s.height
+                        );
+                    }
+                }
                 if output.is_none() {
                     println!("\n{}", res.text);
                 }

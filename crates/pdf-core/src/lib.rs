@@ -141,11 +141,12 @@ pub use measure::{
 #[cfg(feature = "ocr")]
 pub use ocr::OcrsEngine;
 pub use ocr::{
-    DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrEngineLanguages, OcrPageResult, OcrResult,
-    OcrRunOptions, OcrStatus, OcrWord, RECOGNITION_MODEL_FILE, ocr_engine_supports_language,
-    ocr_pdf, ocr_pdf_with_options, ocr_pdf_with_progress, ocr_status, ocr_status_with_models_dir,
-    parse_tesseract_langs, parse_tesseract_tsv, parse_windows_ocr_json, parse_windows_ocr_langs,
-    resolve_ocrs_models_dir, resolve_tesseract_language,
+    DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrConfidenceSummary, OcrEngineLanguages, OcrPageResult,
+    OcrResult, OcrRunOptions, OcrStatus, OcrSuspect, OcrWord, RECOGNITION_MODEL_FILE,
+    extract_ocr_suspects, normalize_confidence_pct, ocr_confidence_summary,
+    ocr_engine_supports_language, ocr_pdf, ocr_pdf_with_options, ocr_pdf_with_progress, ocr_status,
+    ocr_status_with_models_dir, parse_tesseract_langs, parse_tesseract_tsv, parse_windows_ocr_json,
+    parse_windows_ocr_langs, resolve_ocrs_models_dir, resolve_tesseract_language,
 };
 #[cfg(feature = "ocr")]
 pub use ocr_ppocr::PpOcrEngine;

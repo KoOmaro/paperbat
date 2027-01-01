@@ -10,10 +10,10 @@ use pdf_core::{
     compare_pdfs_all_pages, compress_pdf, create_template_pdf_localized, crop_pages,
     delete_bookmark, docx_to_pdf, export_pages_to_images, export_tables_to_csv,
     export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown,
-    extract_signature_image, extract_tables, extract_text, fill_form_fields, flatten_pdf,
-    images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_pdf,
-    inspect_signatures, list_bookmarks, list_form_fields, measure_on_page, merge_pdfs,
-    ocr_pdf_with_options, parse_page_ranges, preflight_audit_with_profile,
+    extract_ocr_suspects, extract_signature_image, extract_tables, extract_text, fill_form_fields,
+    flatten_pdf, images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page,
+    inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields, measure_on_page, merge_pdfs,
+    ocr_confidence_summary, ocr_pdf_with_options, parse_page_ranges, preflight_audit_with_profile,
     protect_pdf_with_permissions, redact_text_patterns, render_page_png, resize_pages,
     rotate_pages, sanitize_pdf_deep, search_local_index, search_text, sign_pdf_with_certificate,
     split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
@@ -756,7 +756,8 @@ fn tool_definitions_part1() -> Value {
                         "engine": { "type": "string", "enum": ["auto", "ocrs", "ppocr", "tesseract", "windows"], "default": "auto" },
                         "force": { "type": "boolean", "default": false, "description": "Re-OCR pages that already contain extractable text" },
                         "models_dir": { "type": "string", "description": "Optional directory with ocrs or ppocr ONNX model files" },
-                        "detect_orientation": { "type": "boolean", "default": false, "description": "Correct upside-down lines with the optional PP-OCR orientation model (ppocr engine only)" }
+                        "detect_orientation": { "type": "boolean", "default": false, "description": "Correct upside-down lines with the optional PP-OCR orientation model (ppocr engine only)" },
+                        "min_confidence": { "type": "number", "minimum": 0, "maximum": 100, "description": "Optional confidence threshold (0..100) to include confidence_summary and suspects alongside OCR output" }
                     },
                     "required": ["input"]
                 }
@@ -2178,7 +2179,17 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
             };
             let res = ocr_pdf_with_options(&input, output.as_deref(), &opts)
                 .map_err(|e| e.to_string())?;
-            Ok(json!([{ "type": "text", "text": to_pretty_json(&res)? }]))
+            if let Some(min_conf) = args.get("min_confidence").and_then(Value::as_f64) {
+                let threshold = min_conf as f32;
+                let payload = json!({
+                    "ocr": res,
+                    "confidence_summary": ocr_confidence_summary(&res, threshold),
+                    "suspects": extract_ocr_suspects(&res, threshold),
+                });
+                Ok(json!([{ "type": "text", "text": to_pretty_json(&payload)? }]))
+            } else {
+                Ok(json!([{ "type": "text", "text": to_pretty_json(&res)? }]))
+            }
         }
         "pdf_compare" => {
             let a = policy.check_read_path(&get_str("a")?)?;
