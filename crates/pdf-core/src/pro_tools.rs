@@ -29,7 +29,7 @@ pub struct DocumentAnnotation {
     pub color: RgbColor,
 }
 
-fn invert_affine(m: [f32; 6]) -> [f32; 6] {
+pub(crate) fn invert_affine(m: [f32; 6]) -> [f32; 6] {
     let [a, b, c, d, e, f] = m;
     let det = a * d - b * c;
     if det.abs() < 1e-6 {
@@ -86,7 +86,10 @@ fn num_f32(obj: &Object) -> Option<f32> {
     }
 }
 
-fn get_page_annots(doc: &Document, page_id: ObjectId) -> (Vec<Object>, Option<ObjectId>) {
+pub(crate) fn get_page_annots(
+    doc: &Document,
+    page_id: ObjectId,
+) -> (Vec<Object>, Option<ObjectId>) {
     let Ok(pd) = doc.get_object(page_id).and_then(Object::as_dict) else {
         return (Vec::new(), None);
     };
@@ -105,7 +108,7 @@ fn get_page_annots(doc: &Document, page_id: ObjectId) -> (Vec<Object>, Option<Ob
     }
 }
 
-fn set_page_annots(
+pub(crate) fn set_page_annots(
     doc: &mut Document,
     page_id: ObjectId,
     annots_ref: Option<ObjectId>,

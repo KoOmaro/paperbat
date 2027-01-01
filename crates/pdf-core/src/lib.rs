@@ -8,6 +8,7 @@ pub mod edit_in_place;
 pub mod export_docs;
 pub mod fonts;
 pub mod forms_bookmarks;
+pub mod ink;
 pub mod inspect;
 pub mod layout;
 mod load;
@@ -130,6 +131,10 @@ pub use forms_bookmarks::{
     delete_bookmark, fill_form_fields, flatten_pdf, insert_blank_page, insert_image_on_page,
     list_bookmarks, list_form_fields, preflight_audit, preflight_audit_with_profile,
     read_image_preview_png, set_bookmarks, split_pdf_by_bookmarks, validate_pdfa,
+};
+pub use ink::{
+    InkPoint, InkStroke, InkStrokeRef, NEUTRAL_PRESSURE, StoredInkStroke, edit_ink, ink_width,
+    list_ink_strokes,
 };
 pub use inspect::{
     PageInfo, PdfMetadata, SearchHighlight, SearchHit, SearchMatch, extract_text, inspect_pdf,

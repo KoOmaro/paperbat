@@ -1789,6 +1789,9 @@ pub fn resize_pages(
                         );
                     }
                 }
+                if let Ok(ad) = doc.get_object_mut(aid).and_then(Object::as_dict_mut) {
+                    crate::ink::scale_ink(ad, s, tx, ty);
+                }
             }
         }
 
