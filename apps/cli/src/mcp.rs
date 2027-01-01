@@ -5,16 +5,17 @@ use pdf_core::{
     PageSizePreset, PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset, RgbColor,
     SignatureExtractOptions, SigningIdentity, SigningTime, add_bookmark, add_form_field,
     add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note,
-    add_text_annotation, add_watermark, burst_pdf, compare_pdfs, compare_pdfs_all_pages,
-    compress_pdf, create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf,
-    export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx, export_to_docx,
-    export_to_html, export_to_markdown, extract_signature_image, extract_tables, extract_text,
-    fill_form_fields, flatten_pdf, images_to_pdf, insert_blank_page, insert_file_pages_after,
-    insert_image_on_page, inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields,
-    merge_pdfs, ocr_pdf_with_options, parse_page_ranges, preflight_audit_with_profile,
-    protect_pdf_with_permissions, redact_text_patterns, render_page_png, resize_pages,
-    rotate_pages, sanitize_pdf_deep, search_text, sign_pdf_with_certificate, split_pdf,
-    split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa,
+    add_text_annotation, add_watermark, build_or_update_search_index, burst_pdf, compare_pdfs,
+    compare_pdfs_all_pages, compress_pdf, create_template_pdf_localized, crop_pages,
+    delete_bookmark, docx_to_pdf, export_pages_to_images, export_tables_to_csv,
+    export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown,
+    extract_signature_image, extract_tables, extract_text, fill_form_fields, flatten_pdf,
+    images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_pdf,
+    inspect_signatures, list_bookmarks, list_form_fields, merge_pdfs, ocr_pdf_with_options,
+    parse_page_ranges, preflight_audit_with_profile, protect_pdf_with_permissions,
+    redact_text_patterns, render_page_png, resize_pages, rotate_pages, sanitize_pdf_deep,
+    search_local_index, search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
+    stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -39,6 +40,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "pdf_summary",
     "pdf_signatures",
     "pdf_search",
+    "pdf_index_search",
 ];
 
 /// Access-control policy for the opt-in stdio MCP server.
@@ -94,6 +96,23 @@ impl McpSecurityPolicy {
                 p.display(),
                 meta.len(),
                 self.max_file_bytes
+            ));
+        }
+        Ok(canon)
+    }
+
+    /// Validate and canonicalize an existing input directory path against `--read-root`.
+    pub fn check_read_dir(&self, raw: &str) -> Result<PathBuf, String> {
+        let p = Path::new(raw);
+        let canon = std::fs::canonicalize(p)
+            .map_err(|e| format!("Cannot access directory '{}': {e}", p.display()))?;
+        if !canon.is_dir() {
+            return Err(format!("Input path is not a directory: {}", p.display()));
+        }
+        if !self.read_roots.is_empty() && !self.read_roots.iter().any(|r| canon.starts_with(r)) {
+            return Err(format!(
+                "Access denied: '{}' is outside allowed --read-root directories",
+                p.display()
             ));
         }
         Ok(canon)
@@ -1482,6 +1501,32 @@ fn tool_definitions_part2() -> Value {
             }
     },
     {
+            "name": "pdf_index_build",
+            "description": "Build or incrementally update a persistent JSON full-text search index for PDFs in a folder.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "dir": { "type": "string" },
+                            "index": { "type": "string" },
+                            "recursive": { "type": "boolean", "default": true }
+                    },
+                    "required": ["dir", "index"]
+            }
+    },
+    {
+            "name": "pdf_index_search",
+            "description": "Search a persistent local JSON full-text index created by pdf_index_build.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "index": { "type": "string" },
+                            "query": { "type": "string" },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 20 }
+                    },
+                    "required": ["index", "query"]
+            }
+    },
+    {
             "name": "pdf_search",
             "description": "Search for text across all pages of a PDF.",
             "inputSchema": {
@@ -2450,6 +2495,24 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
                 json!([{ "type": "text", "text": format!("Watermarked {count} pages -> {}", output.display()) }]),
             )
         }
+        "pdf_index_build" => {
+            let dir = policy.check_read_dir(&get_str("dir")?)?;
+            let index = policy.check_write_file(&get_str("index")?)?;
+            let recursive = args
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let report =
+                build_or_update_search_index(&dir, &index, recursive).map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&report)? }]))
+        }
+        "pdf_index_search" => {
+            let index = policy.check_read_path(&get_str("index")?)?;
+            let query = get_str("query")?;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let hits = search_local_index(&index, &query, limit).map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&hits)? }]))
+        }
         "pdf_search" => {
             let path = policy.check_read_path(&get_str("path")?)?;
             let hits = search_text(&path, &get_str("query")?).map_err(|e| e.to_string())?;
@@ -2537,7 +2600,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names.len(), 54);
+        assert_eq!(names.len(), 56);
         for expected in [
             "pdf_word_to_pdf",
             "pdf_template",
@@ -2550,6 +2613,8 @@ mod tests {
             "pdf_extract_tables",
             "pdf_export_tables",
             "pdf_validate_pdfa",
+            "pdf_index_build",
+            "pdf_index_search",
             "pdf_add_bookmark",
             "pdf_delete_bookmark",
             "pdf_protect",
@@ -2589,6 +2654,7 @@ mod tests {
         assert!(dispatch_tool("pdf_flatten", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_resize_pages", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_export_tables", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_index_build", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_add_bookmark", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_delete_bookmark", &json!({}), &ro).is_err());
         assert!(

@@ -20,6 +20,7 @@ pub mod protect;
 pub mod redact;
 pub mod render;
 pub mod rtl;
+pub mod search_index;
 pub mod sign;
 pub mod signature_image;
 mod template_strings;
@@ -165,6 +166,10 @@ pub use pro_tools::{
 };
 pub use protect::{ProtectPermissions, protect_pdf, protect_pdf_with_permissions};
 pub use redact::{PatternRedactReport, RedactPreset, add_redact_rect, redact_text_patterns};
+pub use search_index::{
+    IndexSearchHit, IndexUpdateReport, IndexedDocument, IndexedPage, SEARCH_INDEX_VERSION,
+    SearchIndex, build_or_update_search_index, search_local_index,
+};
 pub use render::{
     ImageExportFormat, PdfRenderCache, RenderCacheStats, RenderedPage, export_pages_to_images,
     render_page_png, render_page_png_from_bytes,

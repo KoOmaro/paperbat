@@ -9,9 +9,9 @@ use pdf_core::{
     PageSizePreset, PageTransform, PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset,
     RgbColor, SignatureExtractOptions, SigningIdentity, SigningTime, TemplateKind, TextEditStyle,
     add_bookmark, add_form_field, add_header_footer_bates, add_highlight_rect, add_redact_rect,
-    add_stamp, add_sticky_note, add_text_annotation, add_watermark, burst_pdf, compare_pdfs,
-    compare_pdfs_all_pages, compress_pdf, create_identity_pkcs12, create_sample_pdf,
-    create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf,
+    add_stamp, add_sticky_note, add_text_annotation, add_watermark, build_or_update_search_index,
+    burst_pdf, compare_pdfs, compare_pdfs_all_pages, compress_pdf, create_identity_pkcs12,
+    create_sample_pdf, create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf,
     edit_text_block_styled, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx,
     export_to_docx, export_to_html, export_to_markdown, extract_signature_image, extract_tables,
     extract_text, fill_form_fields, find_and_replace_text, flatten_pdf, images_to_pdf,
@@ -19,9 +19,9 @@ use pdf_core::{
     inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields, merge_pdfs,
     ocr_pdf_with_options, ocr_status_with_models_dir, parse_page_ranges,
     preflight_audit_with_profile, protect_pdf_with_permissions, redact_text_patterns,
-    reorder_and_transform, resize_pages, rotate_pages, sanitize_pdf_deep, search_text,
-    sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages,
-    summarize_pdf, unlock_pdf, validate_pdfa, write_identity_file,
+    reorder_and_transform, resize_pages, rotate_pages, sanitize_pdf_deep, search_local_index,
+    search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
+    stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa, write_identity_file,
 };
 use pdf_core::{DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrRunOptions, RECOGNITION_MODEL_FILE};
 use std::collections::HashMap;
@@ -540,6 +540,24 @@ enum Commands {
     },
     /// Search for text across all pages of a PDF
     Search { input: PathBuf, query: String },
+    /// Build or incrementally update a persistent JSON full-text search index for a PDF folder
+    IndexBuild {
+        dir: PathBuf,
+        #[arg(long)]
+        index: PathBuf,
+        #[arg(long)]
+        recursive: bool,
+    },
+    /// Query a persistent JSON full-text search index built with index-build
+    IndexSearch {
+        #[arg(long)]
+        index: PathBuf,
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Convert a Word (.docx) document to PDF with the built-in converter
     WordToPdf {
@@ -1703,6 +1721,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     println!(
                         "Page {} ({} match): ...{}...",
                         h.page_number, h.match_count, h.snippet
+                    );
+                }
+            }
+        }
+        Commands::IndexBuild {
+            dir,
+            index,
+            recursive,
+        } => {
+            let report = build_or_update_search_index(&dir, &index, recursive)?;
+            println!(
+                "Index ready -> {} ({} total, {} indexed, {} unchanged, {} pruned, {} failed)",
+                report.index_path,
+                report.total_documents,
+                report.indexed_documents,
+                report.skipped_unchanged,
+                report.pruned_documents,
+                report.failed_files.len()
+            );
+            for err in &report.failed_files {
+                eprintln!("  warning: {err}");
+            }
+        }
+        Commands::IndexSearch {
+            index,
+            query,
+            limit,
+            json,
+        } => {
+            let hits = search_local_index(&index, &query, limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            } else if hits.is_empty() {
+                println!("No matches found for '{query}'.");
+            } else {
+                for h in hits {
+                    println!(
+                        "{} (p.{}, score {:.1}): ...{}...",
+                        h.path, h.page_number, h.score, h.snippet
                     );
                 }
             }
