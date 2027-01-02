@@ -96,3 +96,31 @@ fn convert_to_pdfa_reports_remaining_unembedded_fonts_honestly() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn convert_to_pdfa_with_fonts_embeds_standard14_when_installed() {
+    let dir = temp_dir("embed_std14");
+    let src = dir.join("sample.pdf");
+    let out = dir.join("embedded.pdf");
+    create_sample_pdf(&src, 1).unwrap();
+
+    let report =
+        pdf_core::convert_to_pdfa_with_fonts(&src, PdfALevel::PdfA2b, None, None, true, &out)
+            .unwrap();
+    let embedded_any = report
+        .actions_taken
+        .iter()
+        .any(|a| a.starts_with("Embedded replacement TrueType font"));
+    let font_errors = report
+        .remaining_errors
+        .iter()
+        .filter(|e| e.code == "PDFA-FONT-001")
+        .count();
+    if embedded_any {
+        assert_eq!(font_errors, 0, "remaining: {:?}", report.remaining_errors);
+    } else {
+        assert!(font_errors > 0);
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}

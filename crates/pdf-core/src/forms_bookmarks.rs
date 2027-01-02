@@ -2536,6 +2536,26 @@ pub fn convert_to_pdfa(
     output_condition: Option<&str>,
     output: &Path,
 ) -> Result<PdfAConversionReport> {
+    convert_to_pdfa_with_fonts(
+        input,
+        level,
+        icc_profile_bytes,
+        output_condition,
+        false,
+        output,
+    )
+}
+
+/// Same as [`convert_to_pdfa`], optionally replacing unembedded Latin Standard-14 fonts
+/// (`Helvetica*`, `Times*`, `Courier*`) with embedded TrueType equivalents installed locally.
+pub fn convert_to_pdfa_with_fonts(
+    input: &Path,
+    level: PdfALevel,
+    icc_profile_bytes: Option<&[u8]>,
+    output_condition: Option<&str>,
+    embed_standard14_fonts: bool,
+    output: &Path,
+) -> Result<PdfAConversionReport> {
     let mut doc = crate::load::document_raw(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::InvalidInput(
@@ -2584,7 +2604,8 @@ pub fn convert_to_pdfa(
             .is_some_and(|s| stream_uses_lzw(&s.dict));
         if should_reencode
             && let Ok(Object::Stream(stream)) = doc.get_object_mut(id)
-            && let Ok(raw) = stream.decompressed_content()
+            && let Ok(raw) =
+                stream.decompressed_content_with_limit(crate::load::MAX_DECOMPRESSED_STREAM_BYTES)
         {
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
             if enc.write_all(&raw).is_ok()
@@ -2684,6 +2705,51 @@ pub fn convert_to_pdfa(
         actions.push(format!(
             "Removed {stripped_emb} embedded file entr(ies) for PDF/A-1b"
         ));
+    }
+
+    if embed_standard14_fonts {
+        let mut stream_cache = HashMap::new();
+        let mut embedded_count = 0usize;
+        let candidates: Vec<(ObjectId, String)> = doc
+            .objects
+            .iter()
+            .filter_map(|(id, obj)| {
+                let Object::Dictionary(d) = obj else {
+                    return None;
+                };
+                if d.get(b"Type").ok().and_then(|o| o.as_name().ok()) != Some(b"Font") {
+                    return None;
+                }
+                if d.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) != Some(b"Type1") {
+                    return None;
+                }
+                if d.has(b"FontDescriptor") {
+                    return None;
+                }
+                let base = d
+                    .get(b"BaseFont")
+                    .ok()
+                    .and_then(|o| o.as_name().ok())
+                    .map(|n| String::from_utf8_lossy(n).into_owned())?;
+                Some((*id, base))
+            })
+            .collect();
+        for (font_id, base_name) in candidates {
+            if let Some(replacement) = crate::fonts::embed_standard14_replacement_dict(
+                &mut doc,
+                &base_name,
+                &mut stream_cache,
+            ) {
+                doc.objects.insert(font_id, Object::Dictionary(replacement));
+                actions.push(format!(
+                    "Embedded replacement TrueType font for {base_name}"
+                ));
+                embedded_count += 1;
+            }
+        }
+        if embedded_count == 0 {
+            // Leave unembedded fonts untouched; re-validation below reports them honestly.
+        }
     }
 
     let part = level.part_number();

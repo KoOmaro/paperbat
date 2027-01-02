@@ -131,6 +131,7 @@ pub use forms_bookmarks::{
     delete_bookmark, fill_form_fields, flatten_pdf, insert_blank_page, insert_image_on_page,
     list_bookmarks, list_form_fields, preflight_audit, preflight_audit_with_profile,
     read_image_preview_png, set_bookmarks, split_pdf_by_bookmarks, validate_pdfa,
+    convert_to_pdfa_with_fonts,
 };
 pub use ink::{
     InkPoint, InkStroke, InkStrokeRef, NEUTRAL_PRESSURE, StoredInkStroke, edit_ink, ink_width,

@@ -12,7 +12,7 @@ use pdf_core::{
     add_bookmark, add_form_field, add_header_footer_bates, add_highlight_rect, add_redact_rect,
     add_stamp, add_sticky_note, add_text_annotation, add_watermark, annotate_measurement,
     build_or_update_search_index, burst_pdf, calibrate_scale, compare_pdfs, compare_pdfs_all_pages,
-    compress_pdf, convert_to_pdfa, create_identity_pkcs12, create_sample_pdf,
+    compress_pdf, convert_to_pdfa_with_fonts, create_identity_pkcs12, create_sample_pdf,
     create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf, edit_ink,
     edit_text_block_styled, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx,
     export_to_docx, export_to_html, export_to_markdown, extract_ocr_suspects,
@@ -539,6 +539,9 @@ enum Commands {
         /// Optional OutputConditionIdentifier label for the ICC profile
         #[arg(long)]
         condition: Option<String>,
+        /// Replace unembedded Latin Standard-14 fonts with installed system TrueType equivalents
+        #[arg(long)]
+        embed_fonts: bool,
         #[arg(short, long)]
         output: PathBuf,
         #[arg(long)]
@@ -1778,6 +1781,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             level,
             icc,
             condition,
+            embed_fonts,
             output,
             json,
         } => {
@@ -1787,11 +1791,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Some(p) => Some(std::fs::read(p)?),
                 None => None,
             };
-            let report = convert_to_pdfa(
+            let report = convert_to_pdfa_with_fonts(
                 &input,
                 parsed,
                 icc_bytes.as_deref(),
                 condition.as_deref(),
+                embed_fonts,
                 &output,
             )?;
             if json {

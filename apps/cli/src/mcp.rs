@@ -8,17 +8,17 @@ use pdf_core::{
     add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note,
     add_text_annotation, add_watermark, annotate_measurement, build_or_update_search_index,
     burst_pdf, calibrate_scale, compare_pdfs, compare_pdfs_all_pages, compress_pdf,
-    convert_to_pdfa, create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf,
-    edit_ink, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx, export_to_docx,
-    export_to_html, export_to_markdown, extract_ocr_suspects, extract_signature_image,
-    extract_tables, extract_text, fill_form_fields, flatten_pdf, images_to_pdf, insert_blank_page,
-    insert_file_pages_after, insert_image_on_page, inspect_pdf, inspect_signatures, list_bookmarks,
-    list_form_fields, list_ink_strokes, measure_on_page, merge_pdfs, ocr_confidence_summary,
-    ocr_pdf_with_options, parse_page_ranges, preflight_audit_with_profile,
-    protect_pdf_with_permissions, redact_text_patterns, render_page_png, resize_pages,
-    rotate_pages, sanitize_pdf_deep, search_local_index, search_text, sign_pdf_with_certificate,
-    split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
-    validate_pdfa,
+    convert_to_pdfa_with_fonts, create_template_pdf_localized, crop_pages, delete_bookmark,
+    docx_to_pdf, edit_ink, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx,
+    export_to_docx, export_to_html, export_to_markdown, extract_ocr_suspects,
+    extract_signature_image, extract_tables, extract_text, fill_form_fields, flatten_pdf,
+    images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_pdf,
+    inspect_signatures, list_bookmarks, list_form_fields, list_ink_strokes, measure_on_page,
+    merge_pdfs, ocr_confidence_summary, ocr_pdf_with_options, parse_page_ranges,
+    preflight_audit_with_profile, protect_pdf_with_permissions, redact_text_patterns,
+    render_page_png, resize_pages, rotate_pages, sanitize_pdf_deep, search_local_index,
+    search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
+    stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -1599,7 +1599,8 @@ fn tool_definitions_part3() -> Value {
                             "output": { "type": "string" },
                             "level": { "type": "string", "enum": ["1b", "2b", "3b"], "default": "1b" },
                             "icc_path": { "type": "string" },
-                            "output_condition": { "type": "string" }
+                            "output_condition": { "type": "string" },
+                            "embed_fonts": { "type": "boolean", "default": false }
                     },
                     "required": ["input", "output"]
             }
@@ -2729,8 +2730,19 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
                 _ => None,
             };
             let condition = args.get("output_condition").and_then(Value::as_str);
-            let report = convert_to_pdfa(&input, level, icc_bytes.as_deref(), condition, &output)
-                .map_err(|e| e.to_string())?;
+            let embed_fonts = args
+                .get("embed_fonts")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let report = convert_to_pdfa_with_fonts(
+                &input,
+                level,
+                icc_bytes.as_deref(),
+                condition,
+                embed_fonts,
+                &output,
+            )
+            .map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": to_pretty_json(&report)? }]))
         }
         "pdf_list_ink_strokes" => {

@@ -937,6 +937,121 @@ pub(crate) fn ensure_system_ttf_font(
     }))
 }
 
+fn standard14_lookup(base_font: &str) -> Option<(&'static [&'static str], bool, bool)> {
+    const SANS: &[&str] = &["Arial", "Liberation Sans", "DejaVu Sans", "Helvetica"];
+    const SERIF: &[&str] = &[
+        "Times New Roman",
+        "Liberation Serif",
+        "DejaVu Serif",
+        "Times",
+    ];
+    const MONO: &[&str] = &[
+        "Courier New",
+        "Liberation Mono",
+        "DejaVu Sans Mono",
+        "Courier",
+    ];
+    let name = base_font.trim().trim_start_matches('/');
+    match name {
+        "Helvetica" => Some((SANS, false, false)),
+        "Helvetica-Bold" => Some((SANS, true, false)),
+        "Helvetica-Oblique" => Some((SANS, false, true)),
+        "Helvetica-BoldOblique" => Some((SANS, true, true)),
+        "Times-Roman" => Some((SERIF, false, false)),
+        "Times-Bold" => Some((SERIF, true, false)),
+        "Times-Italic" => Some((SERIF, false, true)),
+        "Times-BoldItalic" => Some((SERIF, true, true)),
+        "Courier" => Some((MONO, false, false)),
+        "Courier-Bold" => Some((MONO, true, false)),
+        "Courier-Oblique" => Some((MONO, false, true)),
+        "Courier-BoldOblique" => Some((MONO, true, true)),
+        _ => None,
+    }
+}
+
+/// Build an embedded `TrueType` font dictionary replacing one of the 12 Latin Standard-14
+/// fonts (`Helvetica*`, `Times*`, `Courier*`), caching `FontFile2` stream IDs by file path.
+/// Returns `None` when the font is not a Latin Standard-14 font or no matching system font
+/// is installed locally.
+pub(crate) fn embed_standard14_replacement_dict(
+    doc: &mut Document,
+    base_font: &str,
+    stream_cache: &mut std::collections::HashMap<std::path::PathBuf, (ObjectId, ObjectId)>,
+) -> Option<Dictionary> {
+    let (candidates, bold, italic) = standard14_lookup(base_font)?;
+    let entry = candidates
+        .iter()
+        .find_map(|fam| find_font_entry(fam, bold, italic))?;
+    let raw = std::fs::read(&entry.path).ok()?;
+    let metrics = parse_ttf_full_metrics(&raw, &entry.family)?;
+
+    let style_suffix = match (bold, italic) {
+        (true, true) => "BI",
+        (true, false) => "B",
+        (false, true) => "I",
+        (false, false) => "R",
+    };
+    let embedded_name = format!("PBPDFA+{}_{}", metrics.ps_name, style_suffix);
+
+    let (_font_file_id, desc_id) = if let Some(&cached) = stream_cache.get(&entry.path) {
+        cached
+    } else {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw).ok()?;
+        let compressed = enc.finish().ok()?;
+        let font_file_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Length1" => raw.len() as i64,
+                "Filter" => "FlateDecode",
+            },
+            compressed,
+        ));
+        let mut flags: i64 = 32;
+        if metrics.is_fixed_pitch {
+            flags |= 1;
+        }
+        if italic || metrics.italic_angle.abs() > 0.5 {
+            flags |= 64;
+        }
+        let stem_v: i64 = if bold { 120 } else { 80 };
+        let desc_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => Object::Name(embedded_name.as_bytes().to_vec()),
+            "Flags" => flags,
+            "FontBBox" => vec![
+                (metrics.bbox[0] as i64).into(),
+                (metrics.bbox[1] as i64).into(),
+                (metrics.bbox[2] as i64).into(),
+                (metrics.bbox[3] as i64).into(),
+            ],
+            "ItalicAngle" => metrics.italic_angle,
+            "Ascent" => metrics.ascent as i64,
+            "Descent" => metrics.descent as i64,
+            "CapHeight" => metrics.cap_height as i64,
+            "StemV" => stem_v,
+            "FontFile2" => Object::Reference(font_file_id),
+        });
+        stream_cache.insert(entry.path.clone(), (font_file_id, desc_id));
+        (font_file_id, desc_id)
+    };
+
+    let widths_arr: Vec<Object> = metrics.widths_1000[32..=255]
+        .iter()
+        .map(|&w| (w as i64).into())
+        .collect();
+
+    Some(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "TrueType",
+        "BaseFont" => Object::Name(embedded_name.as_bytes().to_vec()),
+        "FirstChar" => 32i64,
+        "LastChar" => 255i64,
+        "Widths" => widths_arr,
+        "Encoding" => "WinAnsiEncoding",
+        "FontDescriptor" => Object::Reference(desc_id),
+    })
+}
+
 /// Classify an arbitrary font family name into Standard-14 fallback family ("serif", "mono", "sans").
 pub(crate) fn classify_fallback_family(name: &str) -> &'static str {
     let lo = name.to_ascii_lowercase();
