@@ -19,19 +19,19 @@ use pdf_core::{
     AddTextOptions, AppearanceLabels, BookmarkItem, CertSignOptions, CompressOptions,
     CompressPreset, CompressionReport, CropMargins, DocumentAnnotation, FormFieldInfo,
     HeaderFooterConfig, ImageExportFormat, InkStroke, InkStrokeRef, InsertDestination,
-    InsertFileInfo, InsertSource, NewIdentity, NormalizedRect, OcrResult, OcrRunOptions, OcrStatus,
-    PageEditableContent, PageTransform, PdfCitation, PdfError, PdfMetadata, PdfRenderCache,
-    PdfSummary, PreflightReport, QuoteCitation, RedactPreset, RgbColor, SearchHit,
-    SignatureExtractOptions, SignatureInfo, SigningIdentity, SigningIdentityInfo, SigningTime,
-    StoredInkStroke, SystemFontFamily, TemplateKind, TextEditStyle, TextMarkupKind,
-    add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note,
-    add_text_annotation_rich, add_text_highlight, add_text_markup, add_watermark, burst_pdf,
-    compare_pdfs, compress_pdf, create_identity_pkcs12, create_sample_pdf,
-    create_template_pdf_localized, crop_page_to_rect, crop_pages, delete_annotation,
-    delete_pdf_image, docx_to_pdf, edit_ink, edit_text_block_styled, export_bibtex_library,
-    export_pages_to_images, export_to_docx, export_to_html, export_to_markdown, extract_citation,
-    extract_signature_image, extract_text, fill_form_fields, find_and_replace_text,
-    find_supporting_quotes, images_to_pdf, insert_blank_page, insert_image_on_page,
+    InsertFileInfo, InsertSource, NewFormField, NewIdentity, NormalizedRect, OcrResult,
+    OcrRunOptions, OcrStatus, PageEditableContent, PageTransform, PdfCitation, PdfError,
+    PdfMetadata, PdfRenderCache, PdfSummary, PreflightReport, QuoteCitation, RedactPreset,
+    RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo, SigningIdentity,
+    SigningIdentityInfo, SigningTime, StoredInkStroke, SystemFontFamily, TemplateKind,
+    TextEditStyle, TextMarkupKind, add_form_fields, add_header_footer_bates, add_highlight_rect,
+    add_redact_rect, add_stamp, add_sticky_note, add_text_annotation_rich, add_text_highlight,
+    add_text_markup, add_watermark, burst_pdf, compare_pdfs, compress_pdf, create_identity_pkcs12,
+    create_sample_pdf, create_template_pdf_localized, crop_page_to_rect, crop_pages,
+    delete_annotation, delete_pdf_image, docx_to_pdf, edit_ink, edit_text_block_styled,
+    export_bibtex_library, export_pages_to_images, export_to_docx, export_to_html,
+    export_to_markdown, extract_citation, extract_signature_image, extract_text, fill_form_fields,
+    find_and_replace_text, find_supporting_quotes, flatten_pdf, images_to_pdf, insert_blank_page, insert_image_on_page,
     insert_pages_from_files, inspect_page_elements, inspect_pdf, inspect_pdf_unlocked,
     inspect_signatures, list_annotations, list_bookmarks, list_form_fields, list_ink_strokes,
     list_system_fonts, merge_pdfs, ocr_pdf_with_progress, ocr_status, parse_page_ranges,
@@ -1419,6 +1419,30 @@ async fn cmd_fill_form_fields(
 }
 
 #[tauri::command]
+async fn cmd_add_form_fields(
+    input: String,
+    fields: Vec<NewFormField>,
+    output: String,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        add_form_fields(&PathBuf::from(input), &fields, &PathBuf::from(output))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_flatten_pdf(input: String, output: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        flatten_pdf(&PathBuf::from(input), &PathBuf::from(output))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_preflight_audit(path: String) -> Result<PreflightReport, String> {
     tauri::async_runtime::spawn_blocking(move || preflight_audit(&PathBuf::from(path)))
         .await
@@ -2252,6 +2276,8 @@ pub fn run() {
             cmd_set_bookmarks,
             cmd_list_form_fields,
             cmd_fill_form_fields,
+            cmd_add_form_fields,
+            cmd_flatten_pdf,
             cmd_preflight_audit,
             cmd_insert_blank_page,
             cmd_probe_insert_file,

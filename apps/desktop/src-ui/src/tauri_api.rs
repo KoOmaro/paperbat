@@ -1578,6 +1578,33 @@ pub async fn list_form_fields(path: &str) -> Result<Vec<FormFieldInfo>, String> 
     tauri_invoke("cmd_list_form_fields", &serde_json::json!({ "path": path })).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FormFieldKind {
+    Text,
+    Checkbox,
+    Radio,
+    Dropdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewFormField {
+    pub page_number: u32,
+    pub name: String,
+    pub kind: FormFieldKind,
+    pub rect: NormalizedRect,
+    #[serde(default)]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub multiline: bool,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub font_size: Option<f32>,
+}
+
 pub async fn fill_form_fields(
     input: &str,
     values: &HashMap<String, String>,
@@ -1586,6 +1613,26 @@ pub async fn fill_form_fields(
     tauri_invoke(
         "cmd_fill_form_fields",
         &serde_json::json!({ "input": input, "values": values, "output": output }),
+    )
+    .await
+}
+
+pub async fn add_form_fields(
+    input: &str,
+    fields: &[NewFormField],
+    output: &str,
+) -> Result<usize, String> {
+    tauri_invoke(
+        "cmd_add_form_fields",
+        &serde_json::json!({ "input": input, "fields": fields, "output": output }),
+    )
+    .await
+}
+
+pub async fn flatten_pdf(input: &str, output: &str) -> Result<usize, String> {
+    tauri_invoke(
+        "cmd_flatten_pdf",
+        &serde_json::json!({ "input": input, "output": output }),
     )
     .await
 }
@@ -2062,7 +2109,10 @@ pub fn now_hhmm() -> String {
 
 #[cfg(test)]
 mod insert_wire_tests {
-    use super::{BookmarkItem, InsertDestination, InsertSource, PatternRedactReport};
+    use super::{
+        BookmarkItem, FormFieldKind, InsertDestination, InsertSource, NewFormField, NormalizedRect,
+        PatternRedactReport,
+    };
 
     #[test]
     fn insert_dtos_match_backend_wire_shape() {
@@ -2097,5 +2147,29 @@ mod insert_wire_tests {
         assert_eq!(report.matches_redacted, 4);
         assert_eq!(report.pages_affected, 2);
         assert_eq!(report.matched_samples, vec!["a***@b.com"]);
+    }
+
+    #[test]
+    fn new_form_field_dto_matches_backend_wire_shape() {
+        let field = NewFormField {
+            page_number: 2,
+            name: "country".to_string(),
+            kind: FormFieldKind::Dropdown,
+            rect: NormalizedRect {
+                x: 0.1,
+                y: 0.2,
+                width: 0.3,
+                height: 0.05,
+            },
+            default_value: Some("ID".to_string()),
+            options: vec!["ID".to_string(), "US".to_string()],
+            multiline: false,
+            read_only: false,
+            font_size: None,
+        };
+        let json = serde_json::to_string(&field).unwrap();
+        assert!(json.contains(r#""kind":"dropdown""#));
+        assert!(json.contains(r#""page_number":2"#));
+        assert!(json.contains(r#""options":["ID","US"]"#));
     }
 }

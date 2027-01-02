@@ -1964,6 +1964,16 @@ pub fn DocumentStudio(
         signal::<Option<PatternRedactReport>>(None);
     let (form_fields, set_form_fields) = signal::<Option<Vec<FormFieldInfo>>>(None);
     let (form_draft, set_form_draft) = signal::<HashMap<String, String>>(HashMap::new());
+    let (new_field_name, set_new_field_name) = signal(String::new());
+    let (new_field_kind, set_new_field_kind) = signal("text".to_string());
+    let (new_field_default, set_new_field_default) = signal(String::new());
+    let (new_field_options, set_new_field_options) = signal(String::new());
+    let (new_field_x, set_new_field_x) = signal::<f32>(12.0);
+    let (new_field_y, set_new_field_y) = signal::<f32>(20.0);
+    let (new_field_w, set_new_field_w) = signal::<f32>(36.0);
+    let (new_field_h, set_new_field_h) = signal::<f32>(5.0);
+    let (new_field_multiline, set_new_field_multiline) = signal(false);
+    let (new_field_readonly, set_new_field_readonly) = signal(false);
     let (signatures_info, set_signatures_info) = signal::<Option<Vec<SignatureInfo>>>(None);
     let (preflight, set_preflight) = signal::<Option<PreflightReport>>(None);
 
@@ -5620,6 +5630,79 @@ pub fn DocumentStudio(
                         source_path: path,
                         new_path: out,
                         label: i18n.t("studio.status.filled_forms", "Filled PDF form fields"),
+                    }),
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    let handle_add_form_field = move |_| {
+        let page = current_source_page.get_untracked();
+        let field = match build_designer_form_field(
+            page,
+            &new_field_name.get_untracked(),
+            &new_field_kind.get_untracked(),
+            &new_field_default.get_untracked(),
+            &new_field_options.get_untracked(),
+            new_field_x.get_untracked(),
+            new_field_y.get_untracked(),
+            new_field_w.get_untracked(),
+            new_field_h.get_untracked(),
+            new_field_multiline.get_untracked(),
+            new_field_readonly.get_untracked(),
+        ) {
+            Ok(f) => f,
+            Err(err) => {
+                on_status.run((StatusKind::Err, err));
+                return;
+            }
+        };
+        let fname = field.name.clone();
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("add_form_field").await {
+                Ok(out) => match tauri_api::add_form_fields(&path, &[field], &out).await {
+                    Ok(_) => {
+                        set_new_field_name.try_set(String::new());
+                        set_new_field_default.try_set(String::new());
+                        on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
+                                "studio.status.added_form_field",
+                                "Added form field \"{name}\" on page {page}",
+                                &[("name", &fname), ("page", &page.to_string())],
+                            ),
+                        });
+                    }
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    let handle_flatten_forms = move |_| {
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("flattened").await {
+                Ok(out) => match tauri_api::flatten_pdf(&path, &out).await {
+                    Ok(count) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.tf(
+                            "studio.status.flattened_pdf",
+                            "Flattened {count} form/markup item(s)",
+                            &[("count", &count.to_string())],
+                        ),
                     }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
@@ -10431,7 +10514,7 @@ pub fn DocumentStudio(
                             }.into_any(),
 
                             Some(RightDrawerTab::Forms) => view! {
-                                <div style="padding:12px;overflow-y:auto;display:flex;flex-direction:column;gap:10px">
+                                <div style="padding:12px;overflow-y:auto;display:flex;flex-direction:column;gap:12px">
                                     {move || match form_fields.get() {
                                         None => view! {
                                             <p style="color:var(--text-muted);font-size:12px">{move || i18n.t("studio.forms.scanning", "Scanning AcroForm fields…")}</p>
@@ -10487,6 +10570,194 @@ pub fn DocumentStudio(
                                             </>
                                         }.into_any(),
                                     }}
+
+                                    <button
+                                        type="button"
+                                        class="btn btn-sm"
+                                        disabled=move || busy.get()
+                                        on:click=handle_flatten_forms
+                                    >
+                                        {svg_icon(IC_LAYERS, 13, "currentColor")}
+                                        " " {move || i18n.t("studio.forms.flatten_btn", "Flatten Forms & Markups")}
+                                    </button>
+
+                                    <div style="border-top:1px solid var(--border-subtle);padding-top:12px;display:flex;flex-direction:column;gap:8px">
+                                        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                                            <strong style="font-size:12px">{move || i18n.t("studio.forms.designer_title", "Add Form Field")}</strong>
+                                            <span class="all-tools-category-count">
+                                                {move || i18n.tf("common.page_n_colon", "Page {page}:", &[("page", &current_source_page.get().to_string())])}
+                                            </span>
+                                        </div>
+
+                                        <div>
+                                            <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:3px">
+                                                {move || i18n.t("studio.forms.field_name", "Field name")}
+                                            </label>
+                                            <input
+                                                type="text"
+                                                class="input"
+                                                placeholder="full_name"
+                                                prop:value=move || new_field_name.get()
+                                                on:input=move |ev| set_new_field_name.set(event_target_value(&ev))
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:3px">
+                                                {move || i18n.t("studio.forms.field_type", "Field type")}
+                                            </label>
+                                            <select
+                                                class="select"
+                                                style="width:100%"
+                                                prop:value=move || new_field_kind.get()
+                                                on:change=move |ev| {
+                                                    let v = event_target_value(&ev);
+                                                    if v == "checkbox" || v == "radio" {
+                                                        set_new_field_w.set(4.0);
+                                                        set_new_field_h.set(3.0);
+                                                    } else {
+                                                        set_new_field_w.set(36.0);
+                                                        set_new_field_h.set(5.0);
+                                                    }
+                                                    set_new_field_kind.set(v);
+                                                }
+                                            >
+                                                <option value="text">{move || i18n.t("studio.forms.kind_text", "Text box")}</option>
+                                                <option value="checkbox">{move || i18n.t("studio.forms.kind_checkbox", "Checkbox")}</option>
+                                                <option value="radio">{move || i18n.t("studio.forms.kind_radio", "Radio button")}</option>
+                                                <option value="dropdown">{move || i18n.t("studio.forms.kind_dropdown", "Dropdown")}</option>
+                                            </select>
+                                        </div>
+
+                                        <div>
+                                            <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:3px">
+                                                {move || i18n.t("studio.forms.default_value", "Default value")}
+                                            </label>
+                                            <input
+                                                type="text"
+                                                class="input"
+                                                prop:value=move || new_field_default.get()
+                                                on:input=move |ev| set_new_field_default.set(event_target_value(&ev))
+                                            />
+                                        </div>
+
+                                        <Show when=move || matches!(new_field_kind.get().as_str(), "dropdown" | "radio")>
+                                            <div>
+                                                <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:3px">
+                                                    {move || i18n.t("studio.forms.options_csv", "Options (comma-separated)")}
+                                                </label>
+                                                <input
+                                                    type="text"
+                                                    class="input"
+                                                    placeholder="Option A, Option B, Option C"
+                                                    prop:value=move || new_field_options.get()
+                                                    on:input=move |ev| set_new_field_options.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                        </Show>
+
+                                        <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px">
+                                            <label style="font-size:10.5px;color:var(--text-muted)">
+                                                "X%"
+                                                <input
+                                                    type="number"
+                                                    min="0"
+                                                    max="95"
+                                                    step="1"
+                                                    class="input"
+                                                    style="padding:4px 5px;font-size:11.5px"
+                                                    prop:value=move || format!("{:.0}", new_field_x.get())
+                                                    on:input=move |ev| {
+                                                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                            set_new_field_x.set(v.clamp(0.0, 95.0));
+                                                        }
+                                                    }
+                                                />
+                                            </label>
+                                            <label style="font-size:10.5px;color:var(--text-muted)">
+                                                "Y%"
+                                                <input
+                                                    type="number"
+                                                    min="0"
+                                                    max="95"
+                                                    step="1"
+                                                    class="input"
+                                                    style="padding:4px 5px;font-size:11.5px"
+                                                    prop:value=move || format!("{:.0}", new_field_y.get())
+                                                    on:input=move |ev| {
+                                                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                            set_new_field_y.set(v.clamp(0.0, 95.0));
+                                                        }
+                                                    }
+                                                />
+                                            </label>
+                                            <label style="font-size:10.5px;color:var(--text-muted)">
+                                                "W%"
+                                                <input
+                                                    type="number"
+                                                    min="2"
+                                                    max="100"
+                                                    step="1"
+                                                    class="input"
+                                                    style="padding:4px 5px;font-size:11.5px"
+                                                    prop:value=move || format!("{:.0}", new_field_w.get())
+                                                    on:input=move |ev| {
+                                                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                            set_new_field_w.set(v.clamp(2.0, 100.0));
+                                                        }
+                                                    }
+                                                />
+                                            </label>
+                                            <label style="font-size:10.5px;color:var(--text-muted)">
+                                                "H%"
+                                                <input
+                                                    type="number"
+                                                    min="2"
+                                                    max="100"
+                                                    step="1"
+                                                    class="input"
+                                                    style="padding:4px 5px;font-size:11.5px"
+                                                    prop:value=move || format!("{:.0}", new_field_h.get())
+                                                    on:input=move |ev| {
+                                                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                            set_new_field_h.set(v.clamp(2.0, 100.0));
+                                                        }
+                                                    }
+                                                />
+                                            </label>
+                                        </div>
+
+                                        <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:11.5px;color:var(--text-muted)">
+                                            <Show when=move || new_field_kind.get() == "text">
+                                                <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+                                                    <input
+                                                        type="checkbox"
+                                                        prop:checked=move || new_field_multiline.get()
+                                                        on:change=move |ev| set_new_field_multiline.set(event_target_checked(&ev))
+                                                    />
+                                                    <span>{move || i18n.t("studio.forms.multiline", "Multiline")}</span>
+                                                </label>
+                                            </Show>
+                                            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    prop:checked=move || new_field_readonly.get()
+                                                    on:change=move |ev| set_new_field_readonly.set(event_target_checked(&ev))
+                                                />
+                                                <span>{move || i18n.t("studio.forms.read_only", "Read-only")}</span>
+                                            </label>
+                                        </div>
+
+                                        <button
+                                            type="button"
+                                            class="btn btn-primary"
+                                            disabled=move || busy.get() || new_field_name.get().trim().is_empty()
+                                            on:click=handle_add_form_field
+                                        >
+                                            {svg_icon(IC_PLUS, 13, "currentColor")}
+                                            " " {move || i18n.t("studio.forms.add_field_btn", "Add Field")}
+                                        </button>
+                                    </div>
                                 </div>
                             }.into_any(),
 
@@ -12326,5 +12597,121 @@ mod freehand_draw_tests {
             assert!(dx.abs() < 1e-9 && (dy - 8.0).abs() < 1e-9);
         }
         assert!((pan.vy - 1.0).abs() < 0.01);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_designer_form_field(
+    page_number: u32,
+    name: &str,
+    kind_str: &str,
+    default_val: &str,
+    options_csv: &str,
+    x_pct: f32,
+    y_pct: f32,
+    w_pct: f32,
+    h_pct: f32,
+    multiline: bool,
+    read_only: bool,
+) -> Result<tauri_api::NewFormField, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Form field name cannot be empty.".to_string());
+    }
+    let kind = match kind_str.trim().to_ascii_lowercase().as_str() {
+        "checkbox" => tauri_api::FormFieldKind::Checkbox,
+        "radio" => tauri_api::FormFieldKind::Radio,
+        "dropdown" => tauri_api::FormFieldKind::Dropdown,
+        _ => tauri_api::FormFieldKind::Text,
+    };
+    let x = (x_pct / 100.0).clamp(0.0, 0.95);
+    let y = (y_pct / 100.0).clamp(0.0, 0.95);
+    let width = (w_pct / 100.0).clamp(0.02, 1.0 - x);
+    let height = (h_pct / 100.0).clamp(0.02, 1.0 - y);
+    let mut options = Vec::new();
+    if matches!(
+        kind,
+        tauri_api::FormFieldKind::Dropdown | tauri_api::FormFieldKind::Radio
+    ) {
+        for raw in options_csv.split(',') {
+            let opt = raw.trim();
+            if !opt.is_empty() && !options.iter().any(|e| e == opt) {
+                options.push(opt.to_string());
+            }
+        }
+    }
+    let default_trimmed = default_val.trim();
+    Ok(tauri_api::NewFormField {
+        page_number: page_number.max(1),
+        name: trimmed.to_string(),
+        kind,
+        rect: NormalizedRect {
+            x,
+            y,
+            width,
+            height,
+        },
+        default_value: (!default_trimmed.is_empty()).then(|| default_trimmed.to_string()),
+        options,
+        multiline: kind == tauri_api::FormFieldKind::Text && multiline,
+        read_only,
+        font_size: None,
+    })
+}
+
+#[cfg(test)]
+mod form_designer_tests {
+    use super::build_designer_form_field;
+    use crate::tauri_api::FormFieldKind;
+
+    #[test]
+    fn builds_text_and_dropdown_fields_with_clamping_and_dedupe() {
+        let txt = build_designer_form_field(
+            2,
+            " full_name ",
+            "text",
+            "Alice",
+            "",
+            90.0,
+            92.0,
+            40.0,
+            20.0,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(txt.page_number, 2);
+        assert_eq!(txt.name, "full_name");
+        assert_eq!(txt.kind, FormFieldKind::Text);
+        assert!(txt.multiline);
+        assert_eq!(txt.default_value.as_deref(), Some("Alice"));
+        assert!((txt.rect.x + txt.rect.width - 1.0).abs() < 1e-5);
+        assert!((txt.rect.y + txt.rect.height - 1.0).abs() < 1e-5);
+
+        let dd = build_designer_form_field(
+            1,
+            "role",
+            "dropdown",
+            "Admin",
+            "Admin, User, Admin, , Guest",
+            10.0,
+            20.0,
+            30.0,
+            5.0,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(dd.kind, FormFieldKind::Dropdown);
+        assert!(!dd.multiline);
+        assert!(dd.read_only);
+        assert_eq!(dd.options, vec!["Admin", "User", "Guest"]);
+
+        assert!(
+            build_designer_form_field(
+                1, "   ", "text", "", "", 10.0, 10.0, 20.0, 5.0, false, false
+            )
+            .is_err()
+        );
     }
 }
