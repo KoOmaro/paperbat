@@ -28,7 +28,11 @@ pub struct PdfMetadata {
     pub pages: Vec<PageInfo>,
 }
 
-fn read_info_string(doc: &Document, info_dict: &lopdf::Dictionary, key: &[u8]) -> Option<String> {
+pub(crate) fn read_info_string(
+    doc: &Document,
+    info_dict: &lopdf::Dictionary,
+    key: &[u8],
+) -> Option<String> {
     let obj = info_dict.get(key).ok()?;
     let resolved = match obj {
         Object::Reference(id) => doc.get_object(*id).ok()?,

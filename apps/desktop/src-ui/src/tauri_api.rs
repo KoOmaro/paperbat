@@ -1337,6 +1337,61 @@ pub async fn summarize_pdf(path: &str, max_points: usize) -> Result<PdfSummary, 
     .await
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PdfCitation {
+    pub path: String,
+    pub cite_key: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub year: Option<u16>,
+    pub doi: Option<String>,
+    pub arxiv_id: Option<String>,
+    pub bibtex: String,
+    pub apa: String,
+    pub ieee: String,
+    pub markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuoteCitation {
+    pub path: String,
+    pub file_name: String,
+    pub page_number: u32,
+    pub score: f32,
+    pub quote: String,
+    pub cite_key: String,
+    pub inline_citation: String,
+    pub citation: PdfCitation,
+}
+
+pub async fn extract_citation(path: &str) -> Result<PdfCitation, String> {
+    tauri_invoke("cmd_extract_citation", &serde_json::json!({ "path": path })).await
+}
+
+pub async fn find_supporting_quotes(
+    paths: &[String],
+    claim: &str,
+    max_results: usize,
+) -> Result<Vec<QuoteCitation>, String> {
+    tauri_invoke(
+        "cmd_find_supporting_quotes",
+        &serde_json::json!({
+            "paths": paths,
+            "claim": claim,
+            "maxResults": max_results,
+        }),
+    )
+    .await
+}
+
+pub async fn export_bibtex_library(paths: &[String]) -> Result<String, String> {
+    tauri_invoke(
+        "cmd_export_bibtex_library",
+        &serde_json::json!({ "paths": paths }),
+    )
+    .await
+}
+
 pub async fn create_template_pdf(kind: &str, locale: &str) -> Result<String, String> {
     tauri_invoke(
         "cmd_create_template_pdf",

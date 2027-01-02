@@ -20,24 +20,26 @@ use pdf_core::{
     CompressPreset, CompressionReport, CropMargins, DocumentAnnotation, FormFieldInfo,
     HeaderFooterConfig, ImageExportFormat, InkStroke, InkStrokeRef, InsertDestination,
     InsertFileInfo, InsertSource, NewIdentity, NormalizedRect, OcrResult, OcrRunOptions, OcrStatus,
-    PageEditableContent, PageTransform, PdfError, PdfMetadata, PdfRenderCache, PdfSummary,
-    PreflightReport, RedactPreset, RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo,
-    SigningIdentity, SigningIdentityInfo, SigningTime, StoredInkStroke, SystemFontFamily,
-    TemplateKind, TextEditStyle, TextMarkupKind, add_header_footer_bates, add_highlight_rect,
-    add_redact_rect, add_stamp, add_sticky_note, add_text_annotation_rich, add_text_highlight,
-    add_text_markup, add_watermark, burst_pdf, compare_pdfs, compress_pdf, create_identity_pkcs12,
-    create_sample_pdf, create_template_pdf_localized, crop_page_to_rect, crop_pages,
-    delete_annotation, delete_pdf_image, docx_to_pdf, edit_ink, edit_text_block_styled,
-    export_pages_to_images, export_to_docx, export_to_html, export_to_markdown,
-    extract_signature_image, extract_text, fill_form_fields, find_and_replace_text, images_to_pdf,
-    insert_blank_page, insert_image_on_page, insert_pages_from_files, inspect_page_elements,
-    inspect_pdf, inspect_pdf_unlocked, inspect_signatures, list_annotations, list_bookmarks,
-    list_form_fields, list_ink_strokes, list_system_fonts, merge_pdfs, ocr_pdf_with_progress,
-    ocr_status, parse_page_ranges, preflight_audit, probe_insert_file, protect_pdf,
-    read_image_preview_png, redact_text_patterns, reorder_and_transform, replace_pdf_image,
-    rotate_pdf_image, sanitize_metadata, search_text, set_bookmarks, sign_pdf_with_certificate,
-    split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
-    update_annotation, update_metadata, write_identity_file,
+    PageEditableContent, PageTransform, PdfCitation, PdfError, PdfMetadata, PdfRenderCache,
+    PdfSummary, PreflightReport, QuoteCitation, RedactPreset, RgbColor, SearchHit,
+    SignatureExtractOptions, SignatureInfo, SigningIdentity, SigningIdentityInfo, SigningTime,
+    StoredInkStroke, SystemFontFamily, TemplateKind, TextEditStyle, TextMarkupKind,
+    add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note,
+    add_text_annotation_rich, add_text_highlight, add_text_markup, add_watermark, burst_pdf,
+    compare_pdfs, compress_pdf, create_identity_pkcs12, create_sample_pdf,
+    create_template_pdf_localized, crop_page_to_rect, crop_pages, delete_annotation,
+    delete_pdf_image, docx_to_pdf, edit_ink, edit_text_block_styled, export_bibtex_library,
+    export_pages_to_images, export_to_docx, export_to_html, export_to_markdown, extract_citation,
+    extract_signature_image, extract_text, fill_form_fields, find_and_replace_text,
+    find_supporting_quotes, images_to_pdf, insert_blank_page, insert_image_on_page,
+    insert_pages_from_files, inspect_page_elements, inspect_pdf, inspect_pdf_unlocked,
+    inspect_signatures, list_annotations, list_bookmarks, list_form_fields, list_ink_strokes,
+    list_system_fonts, merge_pdfs, ocr_pdf_with_progress, ocr_status, parse_page_ranges,
+    preflight_audit, probe_insert_file, protect_pdf, read_image_preview_png, redact_text_patterns,
+    reorder_and_transform, replace_pdf_image, rotate_pdf_image, sanitize_metadata, search_text,
+    set_bookmarks, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
+    stamp_signature_png_pages, summarize_pdf, unlock_pdf, update_annotation, update_metadata,
+    write_identity_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1181,6 +1183,40 @@ async fn cmd_summarize_pdf(path: String, max_points: usize) -> Result<PdfSummary
 }
 
 #[tauri::command]
+async fn cmd_extract_citation(path: String) -> Result<PdfCitation, String> {
+    tauri::async_runtime::spawn_blocking(move || extract_citation(&PathBuf::from(path)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_find_supporting_quotes(
+    paths: Vec<String>,
+    claim: String,
+    max_results: usize,
+) -> Result<Vec<QuoteCitation>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        find_supporting_quotes(&pbs, &claim, max_results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_export_bibtex_library(paths: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        export_bibtex_library(&pbs)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_create_template_pdf(
     kind: TemplateKind,
     locale: Option<String>,
@@ -2201,6 +2237,9 @@ pub fn run() {
             cmd_sanitize_metadata,
             cmd_compare_pdfs,
             cmd_summarize_pdf,
+            cmd_extract_citation,
+            cmd_find_supporting_quotes,
+            cmd_export_bibtex_library,
             cmd_create_template_pdf,
             cmd_protect_pdf,
             cmd_unlock_pdf,

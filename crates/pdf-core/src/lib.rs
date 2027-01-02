@@ -2,6 +2,7 @@
 
 pub mod annotate;
 pub mod cert_sign;
+pub mod citations;
 pub mod compress;
 pub mod convert;
 pub mod edit_in_place;
@@ -110,6 +111,10 @@ pub use annotate::{
 pub use cert_sign::{
     AppearanceLabels, CertSignOptions, NewIdentity, SigningIdentity, SigningIdentityInfo,
     SigningTime, create_identity_pkcs12, sign_pdf_with_certificate, write_identity_file,
+};
+pub use citations::{
+    CitationStyle, PdfCitation, QuoteCitation, export_bibtex_library, extract_citation,
+    find_supporting_quotes,
 };
 pub use compress::{CompressOptions, CompressPreset, CompressionReport, compress_pdf};
 pub use convert::{create_sample_pdf, docx_to_pdf, images_to_pdf};

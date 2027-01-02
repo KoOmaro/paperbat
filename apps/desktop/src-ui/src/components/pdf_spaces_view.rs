@@ -1,11 +1,29 @@
 use crate::i18n::use_i18n;
 use crate::icons::*;
 use crate::tauri_api::{
-    self, PdfMetadata, PdfSummary, SearchHit, format_bytes, storage_get, storage_set,
+    self, PdfMetadata, PdfSummary, QuoteCitation, SearchHit, format_bytes, storage_get, storage_set,
 };
 use crate::types::StatusKind;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
+use wasm_bindgen::{JsCast, JsValue};
+
+fn copy_text_to_clipboard(text: &str) -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let nav = win.navigator();
+    if let Ok(clip) = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard"))
+        && !clip.is_undefined()
+        && !clip.is_null()
+        && let Ok(write_fn) = js_sys::Reflect::get(&clip, &JsValue::from_str("writeText"))
+        && let Ok(func) = write_fn.dyn_into::<js_sys::Function>()
+    {
+        let _ = func.call1(&clip, &JsValue::from_str(text));
+        return true;
+    }
+    false
+}
 
 const SPACES_STORAGE_KEY: &str = "paperbat.spaces.v1";
 
@@ -71,6 +89,7 @@ pub fn PdfSpacesView(
     let (new_space_name, set_new_space_name) = signal(String::new());
     let (query, set_query) = signal(String::new());
     let (cross_hits, set_cross_hits) = signal::<Vec<CrossFileHit>>(Vec::new());
+    let (quote_hits, set_quote_hits) = signal::<Vec<QuoteCitation>>(Vec::new());
     let (busy, set_busy) = signal(false);
 
     // Persist spaces to localStorage whenever they change
@@ -128,6 +147,7 @@ pub fn PdfSpacesView(
         set_active_space_id.set(id);
         set_new_space_name.set(String::new());
         set_cross_hits.set(Vec::new());
+        set_quote_hits.set(Vec::new());
         on_status.run((
             StatusKind::Ok,
             i18n.tf(
@@ -157,6 +177,7 @@ pub fn PdfSpacesView(
                 set_active_space_id.set(fallback);
             }
             set_cross_hits.set(Vec::new());
+            set_quote_hits.set(Vec::new());
             on_status.run((
                 StatusKind::Ok,
                 i18n.tf(
@@ -402,6 +423,116 @@ pub fn PdfSpacesView(
         });
     };
 
+    let handle_copy_bibtex_all = move |_| {
+        let paths: Vec<String> = active_files
+            .get_untracked()
+            .into_iter()
+            .map(|f| f.meta.file_path)
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::export_bibtex_library(&paths).await {
+                Ok(bib) => {
+                    if copy_text_to_clipboard(&bib) {
+                        on_status.run((
+                            StatusKind::Ok,
+                            i18n.tf(
+                                "spaces.status_bibtex_copied",
+                                "Copied BibTeX for {count} file(s).",
+                                &[("count", &count.to_string())],
+                            ),
+                        ));
+                    } else {
+                        on_status.run((
+                            StatusKind::Idle,
+                            i18n.t(
+                                "studio.status.clipboard_unavail",
+                                "Clipboard API unavailable in this view.",
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.set(false);
+        });
+    };
+
+    let handle_cite_one = move |path: String, file_name: String| {
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::extract_citation(&path).await {
+                Ok(cit) => {
+                    if copy_text_to_clipboard(&cit.bibtex) {
+                        on_status.run((
+                            StatusKind::Ok,
+                            i18n.tf(
+                                "spaces.status_cite_copied",
+                                "Copied BibTeX citation for {name}.",
+                                &[("name", &file_name)],
+                            ),
+                        ));
+                    } else {
+                        on_status.run((
+                            StatusKind::Idle,
+                            i18n.t(
+                                "studio.status.clipboard_unavail",
+                                "Clipboard API unavailable in this view.",
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.set(false);
+        });
+    };
+
+    let handle_find_quotes = move |_| {
+        let claim = query.get_untracked().trim().to_string();
+        let paths: Vec<String> = active_files
+            .get_untracked()
+            .into_iter()
+            .map(|f| f.meta.file_path)
+            .collect();
+        if claim.is_empty() || paths.is_empty() {
+            return;
+        }
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::find_supporting_quotes(&paths, &claim, 12).await {
+                Ok(quotes) => {
+                    let count = quotes.len();
+                    set_quote_hits.set(quotes);
+                    if count == 0 {
+                        on_status.run((
+                            StatusKind::Idle,
+                            i18n.t(
+                                "spaces.status_no_quotes",
+                                "No supporting quotes found for that claim.",
+                            ),
+                        ));
+                    } else {
+                        on_status.run((
+                            StatusKind::Ok,
+                            i18n.tf(
+                                "spaces.status_quotes_found",
+                                "Found {count} supporting quote(s).",
+                                &[("count", &count.to_string())],
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.set(false);
+        });
+    };
+
     view! {
         <div class="home-main" style="padding:20px 28px 36px">
             <div class="hero-banner" style="padding:24px 26px">
@@ -433,6 +564,16 @@ pub fn PdfSpacesView(
                         >
                             {svg_icon(IC_SPARKLES, 14, "currentColor")}
                             <span>{move || i18n.t("spaces.summarize_all", "Summarize All")}</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="btn"
+                            disabled=move || busy.get() || active_files.get().is_empty()
+                            on:click=handle_copy_bibtex_all
+                            style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.28);color:#ffffff"
+                        >
+                            {svg_icon(IC_COPY, 14, "currentColor")}
+                            <span>{move || i18n.t("spaces.copy_bibtex", "Copy BibTeX")}</span>
                         </button>
                         <button
                             type="button"
@@ -476,6 +617,7 @@ pub fn PdfSpacesView(
                                                 on:click=move |_| {
                                                     set_active_space_id.set(sid_select.clone());
                                                     set_cross_hits.set(Vec::new());
+                                                    set_quote_hits.set(Vec::new());
                                                 }
                                             >
                                                 {format!("{display_name} ({count})")}
@@ -543,6 +685,16 @@ pub fn PdfSpacesView(
                         {svg_icon(IC_SEARCH, 14, "currentColor")}
                         <span>{move || i18n.t("spaces.search_btn", "Search Space")}</span>
                     </button>
+                    <button
+                        type="button"
+                        class="btn"
+                        disabled=move || busy.get() || active_files.get().is_empty() || query.get().trim().is_empty()
+                        on:click=handle_find_quotes
+                        style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.28);color:#ffffff;white-space:nowrap"
+                    >
+                        {svg_icon(IC_BOOKMARK, 14, "currentColor")}
+                        <span>{move || i18n.t("spaces.find_quotes", "Find Quotes")}</span>
+                    </button>
                 </form>
             </div>
 
@@ -605,6 +757,122 @@ pub fn PdfSpacesView(
                     </div>
                 </div>
             </div>
+
+            <Show when=move || !quote_hits.get().is_empty()>
+                <section class="home-panel" style="margin-top:16px">
+                    <div class="home-panel-header">
+                        <div>
+                            <h2>{move || i18n.t("spaces.quotes_title", "Supporting Quotes")}</h2>
+                            <p class="home-panel-sub">
+                                {move || {
+                                    let count = quote_hits.get().len();
+                                    let total = active_files.get().len();
+                                    i18n.tf(
+                                        "spaces.quotes_sub",
+                                        "Ranked {count} quote(s) across {total} document(s)",
+                                        &[("count", &count.to_string()), ("total", &total.to_string())],
+                                    )
+                                }}
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            on:click=move |_| set_quote_hits.set(Vec::new())
+                        >
+                            {move || i18n.t("spaces.clear_results", "Clear results")}
+                        </button>
+                    </div>
+                    <div>
+                        {move || {
+                            quote_hits
+                                .get()
+                                .into_iter()
+                                .map(|q| {
+                                    let open_path = q.path.clone();
+                                    let quote_copy = format!("\"{}\" {}", q.quote, q.inline_citation);
+                                    let bib_copy = q.citation.bibtex.clone();
+                                    let file_name_copy = q.file_name.clone();
+                                    let page_s = q.page_number.to_string();
+                                    let score_pct = format!("{}%", (q.score * 100.0).round() as u32);
+                                    view! {
+                                        <div class="space-hit-row">
+                                            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                                                <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
+                                                    {svg_icon(IC_BOOKMARK, 14, "var(--crimson-text)")}
+                                                    <strong style="color:var(--text)">{q.file_name}</strong>
+                                                    <span class="all-tools-category-count">
+                                                        {move || i18n.tf("common.page_n_colon", "Page {page}:", &[("page", &page_s)])}
+                                                    </span>
+                                                    <span class="all-tools-category-count">{q.inline_citation}</span>
+                                                    <span class="all-tools-category-count">{score_pct}</span>
+                                                </div>
+                                                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm"
+                                                        on:click=move |_| {
+                                                            if copy_text_to_clipboard(&quote_copy) {
+                                                                on_status.run((
+                                                                    StatusKind::Ok,
+                                                                    i18n.t("spaces.status_quote_copied", "Copied quote and citation."),
+                                                                ));
+                                                            } else {
+                                                                on_status.run((
+                                                                    StatusKind::Idle,
+                                                                    i18n.t("studio.status.clipboard_unavail", "Clipboard API unavailable in this view."),
+                                                                ));
+                                                            }
+                                                        }
+                                                    >
+                                                        {svg_icon(IC_COPY, 12, "currentColor")}
+                                                        <span>{move || i18n.t("spaces.copy_quote_cite", "Copy Quote + Cite")}</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm"
+                                                        on:click=move |_| {
+                                                            if copy_text_to_clipboard(&bib_copy) {
+                                                                on_status.run((
+                                                                    StatusKind::Ok,
+                                                                    i18n.tf(
+                                                                        "spaces.status_cite_copied",
+                                                                        "Copied BibTeX citation for {name}.",
+                                                                        &[("name", &file_name_copy)],
+                                                                    ),
+                                                                ));
+                                                            } else {
+                                                                on_status.run((
+                                                                    StatusKind::Idle,
+                                                                    i18n.t("studio.status.clipboard_unavail", "Clipboard API unavailable in this view."),
+                                                                ));
+                                                            }
+                                                        }
+                                                    >
+                                                        {svg_icon(IC_CLIPBOARD, 12, "currentColor")}
+                                                        <span>{move || i18n.t("spaces.cite_one", "Cite")}</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm"
+                                                        on:click=move |_| on_open_pdf.run(open_path.clone())
+                                                    >
+                                                        {svg_icon(IC_ARROW_RIGHT, 12, "currentColor")}
+                                                        <span>{move || i18n.t("common.open", "Open")}</span>
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            <div class="space-hit-snippet" style="margin-top:6px;line-height:1.5">
+                                                {format!("\"{}\"", q.quote)}
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </div>
+                </section>
+            </Show>
 
             <Show when=move || !cross_hits.get().is_empty()>
                 <section class="home-panel" style="margin-top:16px">
@@ -713,6 +981,7 @@ pub fn PdfSpacesView(
                                     }
                                 });
                                 set_cross_hits.set(Vec::new());
+                                set_quote_hits.set(Vec::new());
                             }
                         >
                             {svg_icon(IC_TRASH, 13, "currentColor")}
@@ -755,8 +1024,10 @@ pub fn PdfSpacesView(
                                     .map(|f| {
                                         let path_open = f.meta.file_path.clone();
                                         let path_sum = f.meta.file_path.clone();
+                                        let path_cite = f.meta.file_path.clone();
                                         let path_rm = f.meta.file_path.clone();
                                         let name_sum = f.meta.file_name.clone();
+                                        let name_cite = f.meta.file_name.clone();
                                         let name_title = f.meta.file_name.clone();
                                         let name_open_aria = i18n.tf("spaces.open_aria", "Open {name}", &[("name", &f.meta.file_name)]);
                                         let name_rm_aria = i18n.tf("spaces.remove_aria", "Remove {name}", &[("name", &f.meta.file_name)]);
@@ -793,6 +1064,18 @@ pub fn PdfSpacesView(
                                                             }
                                                         >
                                                             {svg_icon(IC_SPARKLES, 14, "#a78bfa")}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="mini-btn"
+                                                            title=move || i18n.t("spaces.cite_one", "Cite")
+                                                            aria-label=move || i18n.t("spaces.cite_one", "Cite")
+                                                            disabled=move || busy.get()
+                                                            on:click=move |_| {
+                                                                handle_cite_one(path_cite.clone(), name_cite.clone());
+                                                            }
+                                                        >
+                                                            {svg_icon(IC_BOOKMARK, 14, "currentColor")}
                                                         </button>
                                                         <button
                                                             type="button"

@@ -4,7 +4,7 @@ mod mcp;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use pdf_core::{
-    CertSignOptions, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
+    CertSignOptions, CitationStyle, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
     HeaderFooterConfig, ImageExportFormat, InkStroke, InkStrokeRef, MeasurementKind,
     MeasurementUnit, NewFormField, NewIdentity, NormPoint, NormalizedRect, PageSizePreset,
     PageTransform, PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset, RgbColor,
@@ -14,17 +14,17 @@ use pdf_core::{
     build_or_update_search_index, burst_pdf, calibrate_scale, compare_pdfs, compare_pdfs_all_pages,
     compress_pdf, convert_to_pdfa_with_fonts, create_identity_pkcs12, create_sample_pdf,
     create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf, edit_ink,
-    edit_text_block_styled, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx,
-    export_to_docx, export_to_html, export_to_markdown, extract_ocr_suspects,
-    extract_signature_image, extract_tables, extract_text, fill_form_fields, find_and_replace_text,
-    flatten_pdf, images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page,
-    inspect_page_elements, inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields,
-    list_ink_strokes, measure_on_page, merge_pdfs, ocr_confidence_summary, ocr_pdf_with_options,
-    ocr_status_with_models_dir, parse_page_ranges, preflight_audit_with_profile,
-    protect_pdf_with_permissions, redact_text_patterns, reorder_and_transform, resize_pages,
-    rotate_pages, sanitize_pdf_deep, search_local_index, search_text, sign_pdf_with_certificate,
-    split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
-    validate_pdfa, write_identity_file,
+    edit_text_block_styled, export_bibtex_library, export_pages_to_images, export_tables_to_csv,
+    export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown, extract_citation,
+    extract_ocr_suspects, extract_signature_image, extract_tables, extract_text, fill_form_fields,
+    find_and_replace_text, find_supporting_quotes, flatten_pdf, images_to_pdf, insert_blank_page,
+    insert_file_pages_after, insert_image_on_page, inspect_page_elements, inspect_pdf,
+    inspect_signatures, list_bookmarks, list_form_fields, list_ink_strokes, measure_on_page,
+    merge_pdfs, ocr_confidence_summary, ocr_pdf_with_options, ocr_status_with_models_dir,
+    parse_page_ranges, preflight_audit_with_profile, protect_pdf_with_permissions,
+    redact_text_patterns, reorder_and_transform, resize_pages, rotate_pages, sanitize_pdf_deep,
+    search_local_index, search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
+    stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa, write_identity_file,
 };
 use pdf_core::{DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrRunOptions, RECOGNITION_MODEL_FILE};
 use std::collections::HashMap;
@@ -583,6 +583,37 @@ enum Commands {
     },
     /// Search for text across all pages of a PDF
     Search { input: PathBuf, query: String },
+    /// Extract offline bibliographic metadata and formatted citation (BibTeX, APA, IEEE, Markdown)
+    Cite {
+        input: PathBuf,
+        /// Output citation style: bibtex, apa, ieee, or markdown
+        #[arg(long, default_value = "bibtex")]
+        style: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find ranked supporting quotes across local PDFs for a claim
+    FindQuotes {
+        claim: String,
+        /// One or more PDF files to search (repeatable)
+        #[arg(long = "file")]
+        files: Vec<PathBuf>,
+        /// Optional folder of PDFs to scan (non-symlink .pdf files)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        max_results: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a deduplicated BibTeX library (.bib) from one or more PDFs
+    ExportBibtex {
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Optional output .bib file (prints to stdout when omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Build or incrementally update a persistent JSON full-text search index for a PDF folder
     IndexBuild {
         dir: PathBuf,
@@ -1747,6 +1778,60 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let strokes = list_ink_strokes(&input)?;
             println!("{}", serde_json::to_string_pretty(&strokes)?);
         }
+        Commands::Cite { input, style, json } => {
+            let parsed = CitationStyle::from_name(&style).ok_or_else(|| {
+                format!(
+                    "Unknown citation style '{style}'. Expected: bibtex, apa, ieee, or markdown"
+                )
+            })?;
+            let cit = extract_citation(&input)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cit)?);
+            } else {
+                println!("{}", cit.format_style(parsed));
+            }
+        }
+        Commands::FindQuotes {
+            claim,
+            files,
+            dir,
+            max_results,
+            json,
+        } => {
+            let mut paths = files;
+            if let Some(folder) = dir {
+                collect_pdf_paths(&folder, true, 0, 200, &mut paths);
+            }
+            if paths.is_empty() {
+                return Err("Provide at least one --file <pdf> or --dir <folder>".into());
+            }
+            let quotes = find_supporting_quotes(&paths, &claim, max_results)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&quotes)?);
+            } else if quotes.is_empty() {
+                println!("No supporting quotes found for: {claim}");
+            } else {
+                for q in quotes {
+                    println!(
+                        "[{:.2}] {} p.{} {}\n  \"{}\"\n",
+                        q.score, q.file_name, q.page_number, q.inline_citation, q.quote
+                    );
+                }
+            }
+        }
+        Commands::ExportBibtex { inputs, output } => {
+            let bib = export_bibtex_library(&inputs)?;
+            if let Some(out) = output {
+                std::fs::write(&out, format!("{bib}\n"))?;
+                println!(
+                    "Exported BibTeX library ({} source(s)) -> {}",
+                    inputs.len(),
+                    out.display()
+                );
+            } else {
+                println!("{bib}");
+            }
+        }
         Commands::EditInk {
             input,
             erase_json,
@@ -2378,6 +2463,44 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn collect_pdf_paths(
+    dir: &std::path::Path,
+    recursive: bool,
+    depth: usize,
+    max_files: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > 16 || out.len() >= max_files {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    items.sort();
+    for path in items {
+        if out.len() >= max_files {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() && recursive {
+            collect_pdf_paths(&path, true, depth + 1, max_files, out);
+        } else if meta.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            out.push(path);
+        }
+    }
 }
 
 fn main() -> ExitCode {
