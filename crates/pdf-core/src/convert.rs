@@ -8,7 +8,106 @@ use lopdf::{
 };
 use std::path::{Path, PathBuf};
 
-/// Convert one or more images (PNG, JPEG, WebP, BMP, TIFF) into a multi-page PDF.
+const MAX_TIFF_FRAMES: usize = 500;
+const MAX_TIFF_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+fn read_tiff_u16(bytes: &[u8], off: usize, little_endian: bool) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+    Some(if little_endian {
+        u16::from_le_bytes(slice)
+    } else {
+        u16::from_be_bytes(slice)
+    })
+}
+
+fn read_tiff_u32(bytes: &[u8], off: usize, little_endian: bool) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+    Some(if little_endian {
+        u32::from_le_bytes(slice)
+    } else {
+        u32::from_be_bytes(slice)
+    })
+}
+
+fn write_tiff_u32(bytes: &mut [u8], off: usize, val: u32, little_endian: bool) {
+    let encoded = if little_endian {
+        val.to_le_bytes()
+    } else {
+        val.to_be_bytes()
+    };
+    if let Some(dst) = bytes.get_mut(off..off + 4) {
+        dst.copy_from_slice(&encoded);
+    }
+}
+
+/// Walk a classic TIFF IFD chain, returning `(ifd_offset, next_ifd_field_offset)` for each frame.
+/// Returns `None` for non-classic-TIFF headers (including BigTIFF) or malformed offsets.
+fn collect_tiff_ifds(bytes: &[u8]) -> Option<(bool, Vec<(u32, usize)>)> {
+    let header = bytes.get(..8)?;
+    let little_endian = match &header[..4] {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let mut cur = read_tiff_u32(bytes, 4, little_endian)?;
+    let mut visited = std::collections::HashSet::new();
+    let mut frames = Vec::new();
+    while cur != 0 && frames.len() < MAX_TIFF_FRAMES {
+        if !visited.insert(cur) {
+            break;
+        }
+        let off = cur as usize;
+        let entry_count = read_tiff_u16(bytes, off, little_endian)? as usize;
+        let next_pos = off
+            .checked_add(2)?
+            .checked_add(entry_count.checked_mul(12)?)?;
+        let next = read_tiff_u32(bytes, next_pos, little_endian)?;
+        frames.push((cur, next_pos));
+        cur = next;
+    }
+    (!frames.is_empty()).then_some((little_endian, frames))
+}
+
+fn decode_image_frames(img_path: &Path) -> Result<Vec<image::DynamicImage>> {
+    let mut head = [0u8; 4];
+    let is_classic_tiff = std::fs::File::open(img_path).ok().is_some_and(|mut f| {
+        use std::io::Read;
+        f.read_exact(&mut head).is_ok() && matches!(&head, b"II*\0" | b"MM\0*")
+    });
+
+    if is_classic_tiff {
+        let len = std::fs::metadata(img_path)?.len();
+        if len <= MAX_TIFF_FILE_BYTES {
+            let mut bytes = std::fs::read(img_path)?;
+            if let Some((little_endian, frames)) = collect_tiff_ifds(&bytes)
+                && frames.len() > 1
+            {
+                // Detach each IFD from the chain so decoding one frame stays isolated.
+                for &(_, next_pos) in &frames {
+                    write_tiff_u32(&mut bytes, next_pos, 0, little_endian);
+                }
+                let mut decoded = Vec::with_capacity(frames.len());
+                for (ifd_off, _) in frames {
+                    write_tiff_u32(&mut bytes, 4, ifd_off, little_endian);
+                    let img = image::ImageReader::with_format(
+                        std::io::Cursor::new(&bytes),
+                        image::ImageFormat::Tiff,
+                    )
+                    .decode()?;
+                    decoded.push(img);
+                }
+                return Ok(decoded);
+            }
+        }
+    }
+
+    let dyn_img = image::ImageReader::open(img_path)?
+        .with_guessed_format()?
+        .decode()?;
+    Ok(vec![dyn_img])
+}
+
+/// Convert one or more images (PNG, JPEG, WebP, BMP, single- or multi-page TIFF) into a multi-page PDF.
 pub fn images_to_pdf(images: &[PathBuf], output: &Path) -> Result<u32> {
     if images.is_empty() {
         return Err(PdfError::InvalidInput(
@@ -21,66 +120,65 @@ pub fn images_to_pdf(images: &[PathBuf], output: &Path) -> Result<u32> {
     let mut kids = Vec::with_capacity(images.len());
 
     for img_path in images {
-        let dyn_img = image::ImageReader::open(img_path)?
-            .with_guessed_format()?
-            .decode()?;
-        let rgb = dyn_img.to_rgb8();
-        let (w_px, h_px) = (rgb.width(), rgb.height());
+        for dyn_img in decode_image_frames(img_path)? {
+            let rgb = dyn_img.to_rgb8();
+            let (w_px, h_px) = (rgb.width(), rgb.height());
 
-        // Encode cleanly as high-quality JPEG inside the PDF
-        let mut jpeg_bytes = Vec::new();
-        let mut enc = JpegEncoder::new_with_quality(&mut jpeg_bytes, 88);
-        enc.encode(&rgb, w_px, h_px, ColorType::Rgb8.into())?;
+            // Encode cleanly as high-quality JPEG inside the PDF
+            let mut jpeg_bytes = Vec::new();
+            let mut enc = JpegEncoder::new_with_quality(&mut jpeg_bytes, 88);
+            enc.encode(&rgb, w_px, h_px, ColorType::Rgb8.into())?;
 
-        // Fit proportionally onto an A4-ish 595pt width canvas while preserving aspect ratio
-        let page_w = 595.0f32;
-        let page_h = (page_w * (h_px as f32 / w_px.max(1) as f32)).clamp(100.0, 2400.0);
+            // Fit proportionally onto an A4-ish 595pt width canvas while preserving aspect ratio
+            let page_w = 595.0f32;
+            let page_h = (page_w * (h_px as f32 / w_px.max(1) as f32)).clamp(100.0, 2400.0);
 
-        let img_dict = dictionary! {
-            "Type" => "XObject",
-            "Subtype" => "Image",
-            "Width" => w_px as i64,
-            "Height" => h_px as i64,
-            "ColorSpace" => "DeviceRGB",
-            "BitsPerComponent" => 8,
-            "Filter" => "DCTDecode",
-        };
-        let img_id = doc.add_object(Stream::new(img_dict, jpeg_bytes));
-        let img_name = format!("Im{}", img_id.0);
+            let img_dict = dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => w_px as i64,
+                "Height" => h_px as i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            };
+            let img_id = doc.add_object(Stream::new(img_dict, jpeg_bytes));
+            let img_name = format!("Im{}", img_id.0);
 
-        let content = Content {
-            operations: vec![
-                Operation::new("q", vec![]),
-                Operation::new(
-                    "cm",
-                    vec![
-                        page_w.into(),
-                        0.into(),
-                        0.into(),
-                        page_h.into(),
-                        0.into(),
-                        0.into(),
-                    ],
-                ),
-                Operation::new("Do", vec![Object::Name(img_name.clone().into_bytes())]),
-                Operation::new("Q", vec![]),
-            ],
-        };
-        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode()?));
+            let content = Content {
+                operations: vec![
+                    Operation::new("q", vec![]),
+                    Operation::new(
+                        "cm",
+                        vec![
+                            page_w.into(),
+                            0.into(),
+                            0.into(),
+                            page_h.into(),
+                            0.into(),
+                            0.into(),
+                        ],
+                    ),
+                    Operation::new("Do", vec![Object::Name(img_name.clone().into_bytes())]),
+                    Operation::new("Q", vec![]),
+                ],
+            };
+            let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode()?));
 
-        let resources = dictionary! {
-            "XObject" => dictionary! {
-                img_name => img_id,
-            },
-        };
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "MediaBox" => vec![0.into(), 0.into(), page_w.into(), page_h.into()],
-            "Resources" => resources,
-            "Contents" => content_id,
-        });
-        kids.push(Object::Reference(page_id));
+            let resources = dictionary! {
+                "XObject" => dictionary! {
+                    img_name => img_id,
+                },
+            };
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), page_w.into(), page_h.into()],
+                "Resources" => resources,
+                "Contents" => content_id,
+            });
+            kids.push(Object::Reference(page_id));
+        }
     }
 
     let count = kids.len() as u32;
