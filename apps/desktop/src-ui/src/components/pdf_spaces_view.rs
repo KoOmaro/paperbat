@@ -3,6 +3,7 @@ use crate::icons::*;
 use crate::tauri_api::{
     self, PdfMetadata, PdfSummary, QuoteCitation, SearchHit, format_bytes, storage_get, storage_set,
 };
+use crate::tool_registry::HomePrefs;
 use crate::types::StatusKind;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -74,6 +75,7 @@ fn save_spaces(spaces: &[PdfSpace]) {
 
 #[component]
 pub fn PdfSpacesView(
+    home_prefs: ReadSignal<HomePrefs>,
     on_open_pdf: Callback<String>,
     on_status: Callback<(StatusKind, String)>,
 ) -> impl IntoView {
@@ -463,17 +465,24 @@ pub fn PdfSpacesView(
     };
 
     let handle_cite_one = move |path: String, file_name: String| {
+        let style = home_prefs.get_untracked().default_citation_style;
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::extract_citation(&path).await {
                 Ok(cit) => {
-                    if copy_text_to_clipboard(&cit.bibtex) {
+                    let (formatted, style_label) = match style.as_str() {
+                        "apa" => (cit.apa.as_str(), "APA"),
+                        "ieee" => (cit.ieee.as_str(), "IEEE"),
+                        "markdown" => (cit.markdown.as_str(), "Markdown"),
+                        _ => (cit.bibtex.as_str(), "BibTeX"),
+                    };
+                    if copy_text_to_clipboard(formatted) {
                         on_status.run((
                             StatusKind::Ok,
                             i18n.tf(
-                                "spaces.status_cite_copied",
-                                "Copied BibTeX citation for {name}.",
-                                &[("name", &file_name)],
+                                "spaces.status_cite_style_copied",
+                                "Copied {style} citation for {name}.",
+                                &[("style", style_label), ("name", &file_name)],
                             ),
                         ));
                     } else {

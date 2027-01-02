@@ -1731,12 +1731,17 @@ pub fn DocumentStudio(
             (build_page_items(&initial_tab), false)
         };
     let initial_split = format!("1-{}", initial_tab.meta.page_count.clamp(1, 2));
-    // Reopen the document on the page it was last viewed on.
-    let initial_page_index = restored_page_index(
-        tauri_api::storage_get(LAST_PAGE_STORAGE_KEY).as_deref(),
-        &initial_tab.original_path,
-        initial_pages.len(),
-    );
+    let init_home_prefs = crate::tool_registry::load_home_prefs();
+    // Reopen the document on the page it was last viewed on when enabled.
+    let initial_page_index = if init_home_prefs.remember_last_page {
+        restored_page_index(
+            tauri_api::storage_get(LAST_PAGE_STORAGE_KEY).as_deref(),
+            &initial_tab.original_path,
+            initial_pages.len(),
+        )
+    } else {
+        0
+    };
 
     // Layout & active mode signals
     let (left_open, set_left_open) = signal(true);
@@ -1790,7 +1795,6 @@ pub fn DocumentStudio(
     let (pages, set_pages) = signal::<Vec<OrganizeGridItem>>(initial_pages);
     let (dirty_order, set_dirty_order) = signal(initial_dirty_order);
     let (active_index, set_active_index) = signal::<usize>(initial_page_index);
-    let init_home_prefs = crate::tool_registry::load_home_prefs();
     let init_zoom = match init_home_prefs.default_zoom_mode.as_str() {
         "actual" => 1.0_f32,
         "fit_page" => 0.95_f32,
@@ -1814,16 +1818,18 @@ pub fn DocumentStudio(
     let (split_spec, set_split_spec) = signal(initial_split);
     let (burst_size, set_burst_size) = signal::<u32>(1);
     let (bookmark_split_depth, set_bookmark_split_depth) = signal::<u32>(0);
-    let (compress_preset, set_compress_preset) = signal("balanced".to_string());
-    let (export_format, set_export_format) = signal("docx".to_string());
+    let (compress_preset, set_compress_preset) =
+        signal(init_home_prefs.default_compress_preset.clone());
+    let (export_format, set_export_format) = signal(init_home_prefs.default_export_format.clone());
     let (password_input, set_password_input) = signal(String::new());
-    let (watermark_text, set_watermark_text) = signal("CONFIDENTIAL".to_string());
+    let (watermark_text, set_watermark_text) =
+        signal(init_home_prefs.default_watermark_text.clone());
     let (watermark_opacity, set_watermark_opacity) = signal::<f32>(0.2);
     let (crop_margin_pct, set_crop_margin_pct) = signal::<u32>(5);
     let (header_text, set_header_text) = signal(String::new());
     let (footer_text, set_footer_text) = signal(String::new());
     let (include_page_nums, set_include_page_nums) = signal(true);
-    let (bates_prefix, set_bates_prefix) = signal("DOC-".to_string());
+    let (bates_prefix, set_bates_prefix) = signal(init_home_prefs.default_bates_prefix.clone());
 
     // Interactive overlays
     let (sig_modal_open, set_sig_modal_open) = signal(false);
@@ -1879,8 +1885,8 @@ pub fn DocumentStudio(
     let (print_scale_percent, set_print_scale_percent) = signal::<u32>(100);
     let (print_margin_mm, set_print_margin_mm) =
         signal::<u32>(init_home_prefs.default_print_margin_mm);
-    let (print_grayscale, set_print_grayscale) = signal(false);
-    let (print_duplex, set_print_duplex) = signal("simplex".to_string());
+    let (print_grayscale, set_print_grayscale) = signal(init_home_prefs.default_print_grayscale);
+    let (print_duplex, set_print_duplex) = signal(init_home_prefs.default_print_duplex.clone());
     let (print_page_subset, set_print_page_subset) = signal("all".to_string());
     let (print_reverse_order, set_print_reverse_order) = signal(false);
     let (print_preview_idx, set_print_preview_idx) = signal::<usize>(0);
@@ -2032,12 +2038,12 @@ pub fn DocumentStudio(
 
     // Offline OCR state (built-in ocrs, Tesseract, and native Windows OCR)
     let (ocr_status_info, set_ocr_status_info) = signal::<Option<tauri_api::OcrStatus>>(None);
-    let (ocr_lang, set_ocr_lang) = signal("auto".to_string());
-    let (ocr_engine, set_ocr_engine) = signal("auto".to_string());
+    let (ocr_lang, set_ocr_lang) = signal(init_home_prefs.default_ocr_lang.clone());
+    let (ocr_engine, set_ocr_engine) = signal(init_home_prefs.default_ocr_engine.clone());
     let (ocr_scope, set_ocr_scope) = signal("current".to_string());
     let (ocr_range, set_ocr_range) = signal("1".to_string());
-    let (ocr_dpi, set_ocr_dpi) = signal::<u32>(220);
-    let (ocr_force, set_ocr_force) = signal(false);
+    let (ocr_dpi, set_ocr_dpi) = signal::<u32>(init_home_prefs.default_ocr_dpi);
+    let (ocr_force, set_ocr_force) = signal(init_home_prefs.default_ocr_force);
     let (ocr_progress, set_ocr_progress) = signal::<Option<(u32, u32, String)>>(None);
     // PP-OCR Arabic-script model pack download state.
     let (ppocr_downloading, set_ppocr_downloading) = signal(false);
@@ -2636,6 +2642,8 @@ pub fn DocumentStudio(
         let latest_prefs = crate::tool_registry::load_home_prefs();
         set_print_dpi.set(latest_prefs.default_print_dpi);
         set_print_margin_mm.set(latest_prefs.default_print_margin_mm);
+        set_print_duplex.set(latest_prefs.default_print_duplex);
+        set_print_grayscale.set(latest_prefs.default_print_grayscale);
         set_print_current_view_rect.set(view_rect);
         set_print_current_view_page.set(current_source_page.get_untracked());
         set_print_current_view_rot.set(current_rotate_delta.get_untracked());
@@ -2946,11 +2954,15 @@ pub fn DocumentStudio(
                     }
                 }
                 // Reopen the document on the page it was last viewed on (clamped).
-                let restored_index = restored_page_index(
-                    tauri_api::storage_get(LAST_PAGE_STORAGE_KEY).as_deref(),
-                    &current.original_path,
-                    new_page_len,
-                );
+                let restored_index = if home_prefs.get_untracked().remember_last_page {
+                    restored_page_index(
+                        tauri_api::storage_get(LAST_PAGE_STORAGE_KEY).as_deref(),
+                        &current.original_path,
+                        new_page_len,
+                    )
+                } else {
+                    0
+                };
                 set_active_index.set(restored_index);
                 scroll_to_page_after_layout(restored_index);
                 set_rendered_pages.set(HashMap::new());
@@ -3276,7 +3288,7 @@ pub fn DocumentStudio(
             remembered_page_ctx.set_value(ctx);
             return;
         }
-        if page_len > 0 && index < page_len {
+        if page_len > 0 && index < page_len && home_prefs.get_untracked().remember_last_page {
             remember_page_index(&tab.with_untracked(|t| t.original_path.clone()), index);
         }
     });
@@ -3893,14 +3905,16 @@ pub fn DocumentStudio(
             }
             if ctrl && (key == "=" || key == "+") {
                 e.prevent_default();
-                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
-                apply_anchored_zoom(snapped + 0.10, None, false);
+                let step = (home_prefs.get_untracked().zoom_step_pct.clamp(5, 25) as f32) / 100.0;
+                let snapped = (visual_zoom.get_untracked() / step).round() * step;
+                apply_anchored_zoom(snapped + step, None, false);
                 return;
             }
             if ctrl && key == "-" {
                 e.prevent_default();
-                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
-                apply_anchored_zoom(snapped - 0.10, None, false);
+                let step = (home_prefs.get_untracked().zoom_step_pct.clamp(5, 25) as f32) / 100.0;
+                let snapped = (visual_zoom.get_untracked() / step).round() * step;
+                apply_anchored_zoom(snapped - step, None, false);
                 return;
             }
             if key == "F11" || (ctrl && key.eq_ignore_ascii_case("l")) {
@@ -4206,11 +4220,13 @@ pub fn DocumentStudio(
                     // Fine continuous deltas from precision touchpad pinch zoom smoothly.
                     let is_discrete_wheel = e.delta_mode() != 0 || dy.abs() >= 48.0;
                     let next = if is_discrete_wheel {
-                        let snapped = (cur * 10.0).round() / 10.0;
+                        let step =
+                            (home_prefs.get_untracked().zoom_step_pct.clamp(5, 25) as f32) / 100.0;
+                        let snapped = (cur / step).round() * step;
                         if dy < 0.0 {
-                            snapped + 0.10
+                            snapped + step
                         } else if dy > 0.0 {
-                            snapped - 0.10
+                            snapped - step
                         } else {
                             cur
                         }
@@ -5959,14 +5975,14 @@ pub fn DocumentStudio(
                             .await
                         }
                         QuickMode::Comment => {
+                            let author_pref = home_prefs.get_untracked().annotation_author;
+                            let author = if author_pref.trim().is_empty() {
+                                "Paperbat User"
+                            } else {
+                                author_pref.trim()
+                            };
                             tauri_api::add_sticky_note(
-                                &path,
-                                page,
-                                "Paperbat User",
-                                &comment,
-                                npos.x,
-                                npos.y,
-                                &out,
+                                &path, page, author, &comment, npos.x, npos.y, &out,
                             )
                             .await
                         }
@@ -10943,8 +10959,11 @@ pub fn DocumentStudio(
                             type="button"
                             class="rail-btn"
                             on:click=move |_| {
-                                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
-                                apply_anchored_zoom(snapped + 0.10, None, false);
+                                let step = (home_prefs.get_untracked().zoom_step_pct.clamp(5, 25)
+                                    as f32)
+                                    / 100.0;
+                                let snapped = (visual_zoom.get_untracked() / step).round() * step;
+                                apply_anchored_zoom(snapped + step, None, false);
                             }
                             title=move || i18n.t("studio.rail.zoom_in", "Zoom in +10% (Ctrl+= or Ctrl+Scroll Up)")
                         >
@@ -10963,8 +10982,11 @@ pub fn DocumentStudio(
                             type="button"
                             class="rail-btn"
                             on:click=move |_| {
-                                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
-                                apply_anchored_zoom(snapped - 0.10, None, false);
+                                let step = (home_prefs.get_untracked().zoom_step_pct.clamp(5, 25)
+                                    as f32)
+                                    / 100.0;
+                                let snapped = (visual_zoom.get_untracked() / step).round() * step;
+                                apply_anchored_zoom(snapped - step, None, false);
                             }
                             title=move || i18n.t("studio.rail.zoom_out", "Zoom out -10% (Ctrl+- or Ctrl+Scroll Down)")
                         >

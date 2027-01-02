@@ -28,7 +28,55 @@ const THEME_STORAGE_KEY: &str = "paperbat.theme.v1";
 const AUTO_UPDATE_KEY: &str = "paperbat.autocheck_updates.v1";
 
 fn load_auto_update() -> bool {
-    matches!(storage_get(AUTO_UPDATE_KEY).as_deref(), Some("true"))
+    !matches!(storage_get(AUTO_UPDATE_KEY).as_deref(), Some("false"))
+}
+
+fn extract_release_highlights(notes: &str, max_lines: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in notes.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("---")
+            || trimmed.starts_with("***")
+            || trimmed.starts_with("```")
+        {
+            continue;
+        }
+        let cleaned = if let Some(rest) = trimmed.strip_prefix("- ") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("* ") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("• ") {
+            rest
+        } else if trimmed.starts_with('#') {
+            continue;
+        } else {
+            trimmed
+        };
+        let normalized = cleaned
+            .replace("**", "")
+            .replace('`', "")
+            .trim()
+            .to_string();
+        if normalized.len() < 4 {
+            continue;
+        }
+        let capped = if normalized.chars().count() > 110 {
+            let cut = normalized
+                .char_indices()
+                .nth(107)
+                .map(|(i, _)| i)
+                .unwrap_or(normalized.len());
+            format!("{}...", normalized[..cut].trim_end())
+        } else {
+            normalized
+        };
+        out.push(capped);
+        if out.len() >= max_lines {
+            break;
+        }
+    }
+    out
 }
 pub(crate) fn normalize_path_key(path: &str) -> String {
     let trimmed = path.trim();
@@ -709,6 +757,8 @@ pub fn App() -> impl IntoView {
     let (unlock_busy, set_unlock_busy) = signal(false);
     let (update_modal_open, set_update_modal_open) = signal(false);
     let (auto_check_updates, set_auto_check_updates) = signal(load_auto_update());
+    let (update_toast_dismissed, set_update_toast_dismissed) = signal(false);
+    let update_checked_once = StoredValue::new(false);
     let (update_checking, set_update_checking) = signal(false);
     let (update_installing, set_update_installing) = signal(false);
     let (update_info, set_update_info) = signal::<Option<tauri_api::UpdateInfo>>(None);
@@ -801,7 +851,8 @@ pub fn App() -> impl IntoView {
     // Persist recents
     Effect::new(move |_| {
         let list = recent_files.get();
-        let trimmed: Vec<_> = list.into_iter().take(30).collect();
+        let cap = home_prefs.get().max_recent_files.clamp(5, 100);
+        let trimmed: Vec<_> = list.into_iter().take(cap).collect();
         if let Ok(json) = serde_json::to_string(&trimmed) {
             storage_set(RECENT_STORAGE_KEY, &json);
         }
@@ -1875,24 +1926,54 @@ pub fn App() -> impl IntoView {
             }
         });
 
-        if auto_check_updates.get_untracked() {
+        let check_online_once = move || {
+            if !auto_check_updates.get_untracked() || update_checked_once.get_value() {
+                return;
+            }
+            update_checked_once.set_value(true);
             wasm_bindgen_futures::spawn_local(async move {
-                if let Ok(info) = tauri_api::check_for_updates().await
-                    && info.update_available
-                {
-                    let ver = info.latest_version.clone();
-                    set_update_available_badge.try_set(Some(ver.clone()));
-                    set_update_info.try_set(Some(info));
-                    set_status.try_set(StatusMsg {
-                        kind: StatusKind::Ok,
-                        text: i18n.tf(
-                            "status.update_available",
-                            "Paperbat v{version} is available on GitHub Releases.",
-                            &[("version", &ver)],
-                        ),
-                    });
+                match tauri_api::check_for_updates().await {
+                    Ok(info) => {
+                        if info.update_available {
+                            let ver = info.latest_version.clone();
+                            set_update_available_badge.try_set(Some(ver.clone()));
+                            set_update_info.try_set(Some(info));
+                            set_update_toast_dismissed.try_set(false);
+                            set_update_error.try_set(None);
+                            set_status.try_set(StatusMsg {
+                                kind: StatusKind::Ok,
+                                text: i18n.tf(
+                                    "status.update_available",
+                                    "Paperbat v{version} is available on GitHub Releases.",
+                                    &[("version", &ver)],
+                                ),
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        // Offline or unreachable: stay silent and retry when browser fires "online".
+                        update_checked_once.set_value(false);
+                    }
                 }
             });
+        };
+
+        if auto_check_updates.get_untracked() {
+            let navigator_online = web_sys::window()
+                .map(|w| w.navigator().on_line())
+                .unwrap_or(true);
+            if navigator_online {
+                check_online_once();
+            }
+        }
+
+        if let Some(win) = web_sys::window() {
+            let online_cb = Closure::<dyn FnMut()>::new(move || {
+                check_online_once();
+            });
+            let _ =
+                win.add_event_listener_with_callback("online", online_cb.as_ref().unchecked_ref());
+            online_cb.forget();
         }
 
         wasm_bindgen_futures::spawn_local(async move {
@@ -2092,11 +2173,30 @@ pub fn App() -> impl IntoView {
             .map(|t| t.meta.file_name)
     });
 
+    let start_in_app_update = Callback::new(move |(v, n, u): (String, String, String)| {
+        if update_installing.get_untracked() || tabs.with_untracked(|l| l.iter().any(blocks_update))
+        {
+            return;
+        }
+        set_update_installing.set(true);
+        set_update_error.set(None);
+        let reopen: Vec<String> =
+            tabs.with_untracked(|l| l.iter().map(|t| t.original_path.clone()).collect());
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(err) = tauri_api::download_and_install_update(&v, &n, &u, &reopen).await {
+                set_update_error.try_set(Some(err));
+            }
+            set_update_installing.try_set(false);
+        });
+    });
+
     let run_update_check = Callback::new(move |_: ()| {
         set_update_modal_open.set(true);
+        set_update_toast_dismissed.set(false);
         set_update_checking.set(true);
         set_update_error.set(None);
         set_update_progress.set(None);
+        update_checked_once.set_value(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::check_for_updates().await {
                 Ok(info) => {
@@ -2729,6 +2829,7 @@ pub fn App() -> impl IntoView {
                     }.into_any(),
                     ActiveView::Spaces => view! {
                         <PdfSpacesView
+                            home_prefs=home_prefs
                             on_open_pdf=open_path_cb
                             on_status=set_status_msg
                         />
@@ -3015,9 +3116,197 @@ pub fn App() -> impl IntoView {
                         set_home_prefs.set(HomePrefs::default());
                         set_pinned_tools.set(default_pinned_vec());
                     })
+                    on_reset_all_prefs=Callback::new(move |_| {
+                        set_home_prefs.set(HomePrefs::default());
+                        set_pinned_tools.set(default_pinned_vec());
+                        set_theme.set("system".to_string());
+                        set_auto_check_updates.set(true);
+                        storage_set(AUTO_UPDATE_KEY, "true");
+                        for key in [
+                            "paperbat.studio.left_w",
+                            "paperbat.studio.right_w",
+                            "paperbat.home.sidebar_w",
+                            "paperbat.studio.edit_dock",
+                            "paperbat.studio.custom_highlight_hex",
+                            "paperbat.comments.font_size",
+                            "paperbat.comments.box_size",
+                            "paperbat.comments.blink",
+                            "paperbat.comments.icon_style",
+                            "paperbat.studio.pen_used",
+                        ] {
+                            tauri_api::storage_remove(key);
+                        }
+                        set_status_msg.run((
+                            StatusKind::Ok,
+                            i18n.t("settings.reset_all_done", "All preferences reset to defaults."),
+                        ));
+                    })
                     on_clear_recent=clear_recents_cb
                     on_close=Callback::new(move |_| set_settings_open.set(false))
                 />
+            </Show>
+
+            // Custom Right-Side Floating Update Notification Card
+            <Show when=move || {
+                !update_modal_open.get()
+                    && !update_toast_dismissed.get()
+                    && update_info.with(|opt| opt.as_ref().is_some_and(|i| i.update_available))
+            }>
+                {move || {
+                    let Some(info) = update_info.get() else {
+                        return ().into_any();
+                    };
+                    if !info.update_available {
+                        return ().into_any();
+                    }
+                    let cur_v = info.current_version.clone();
+                    let new_v = info.latest_version.clone();
+                    let release_url = info.release_url.clone();
+                    let can_auto = info.can_auto_install;
+                    let asset_n = info.asset_name.clone();
+                    let asset_u = info.asset_url.clone();
+                    let highlights = if home_prefs.get().show_update_notes_preview {
+                        extract_release_highlights(&info.release_notes, 3)
+                    } else {
+                        Vec::new()
+                    };
+                    let has_highlights = !highlights.is_empty();
+                    view! {
+                        <aside class="update-toast" role="status" aria-live="polite">
+                            <div class="update-toast-accent" />
+                            <div class="update-toast-header">
+                                <div class="update-toast-icon">
+                                    {svg_icon(IC_DOWNLOAD, 16, "currentColor")}
+                                </div>
+                                <div class="update-toast-titles">
+                                    <strong>{move || i18n.t("updates.toast_title", "New Paperbat Update Ready")}</strong>
+                                    <span class="update-toast-version">
+                                        {format!("v{cur_v} -> v{new_v}")}
+                                    </span>
+                                </div>
+                                <button
+                                    type="button"
+                                    class="mini-btn"
+                                    aria-label=move || i18n.t("common.close", "Close")
+                                    disabled=move || update_installing.get()
+                                    on:click=move |_| set_update_toast_dismissed.set(true)
+                                >
+                                    {svg_icon(IC_X, 14, "currentColor")}
+                                </button>
+                            </div>
+
+                            <Show when=move || has_highlights>
+                                <ul class="update-toast-notes">
+                                    {highlights
+                                        .clone()
+                                        .into_iter()
+                                        .map(|line| view! { <li>{line}</li> })
+                                        .collect_view()}
+                                </ul>
+                            </Show>
+
+                            <div class="update-toast-trust">
+                                {svg_icon(IC_SHIELD, 12, "currentColor")}
+                                <span>{move || i18n.t("updates.toast_trust", "Verified with SHA-256 before restarting.")}</span>
+                            </div>
+
+                            {move || update_progress.get().map(|p| {
+                                let pct = p
+                                    .total
+                                    .filter(|&t| t > 0)
+                                    .map(|t| ((p.downloaded as f64 / t as f64) * 100.0).min(100.0))
+                                    .unwrap_or(0.0);
+                                let label = match p.stage.as_str() {
+                                    "verifying_manifest" => i18n.t("updates.verifying", "Fetching SHA256SUMS.txt..."),
+                                    "verified" => i18n.t("updates.verified", "Checksum verified. Starting update..."),
+                                    _ => format!(
+                                        "{:.0}% · {} / {}",
+                                        pct,
+                                        format_bytes(p.downloaded),
+                                        p.total.map(format_bytes).unwrap_or_else(|| "?".to_string()),
+                                    ),
+                                };
+                                view! {
+                                    <div class="update-toast-progress">
+                                        <div class="update-toast-track">
+                                            <div class="update-toast-fill" style=format!("width:{pct:.1}%") />
+                                        </div>
+                                        <span>{label}</span>
+                                    </div>
+                                }
+                            })}
+
+                            <Show when=move || can_auto && tabs.with(|l| l.iter().any(blocks_update))>
+                                <div class="update-toast-warn">
+                                    {move || i18n.t("updates.toast_unsaved", "Save open changes before restarting to update.")}
+                                </div>
+                            </Show>
+
+                            {move || update_error.get().map(|err| view! {
+                                <div class="update-toast-error">{err}</div>
+                            })}
+
+                            <div class="update-toast-actions">
+                                {if can_auto && let (Some(an), Some(au)) = (asset_n, asset_u) {
+                                    let v_go = new_v.clone();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="btn btn-sm btn-primary"
+                                            disabled=move || {
+                                                update_installing.get()
+                                                    || tabs.with(|l| l.iter().any(blocks_update))
+                                            }
+                                            on:click=move |_| {
+                                                start_in_app_update.run((v_go.clone(), an.clone(), au.clone()));
+                                            }
+                                        >
+                                            {svg_icon(IC_DOWNLOAD, 13, "currentColor")}
+                                            <span>{move || {
+                                                if update_installing.get() {
+                                                    i18n.t("updates.installing", "Updating...")
+                                                } else {
+                                                    i18n.t("updates.install", "Update & Restart")
+                                                }
+                                            }}</span>
+                                        </button>
+                                    }.into_any()
+                                } else {
+                                    let u_open = release_url.clone();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="btn btn-sm btn-primary"
+                                            on:click=move |_| {
+                                                let u = u_open.clone();
+                                                wasm_bindgen_futures::spawn_local(async move {
+                                                    let _ = tauri_api::open_external_url(&u).await;
+                                                });
+                                            }
+                                        >
+                                            {i18n.t("updates.download_release", "Download Release")}
+                                        </button>
+                                    }.into_any()
+                                }}
+                                <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    on:click=move |_| set_update_modal_open.set(true)
+                                >
+                                    {i18n.t("updates.details", "Details")}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    disabled=move || update_installing.get()
+                                    on:click=move |_| set_update_toast_dismissed.set(true)
+                                >
+                                    {i18n.t("updates.later", "Later")}
+                                </button>
+                            </div>
+                        </aside>
+                    }.into_any()
+                }}
             </Show>
 
             // Unsaved Changes on Window Close / Quit Modal
@@ -3279,20 +3568,7 @@ pub fn App() -> impl IntoView {
                                                                 || tabs.with(|l| l.iter().any(blocks_update))
                                                         }
                                                         on:click=move |_| {
-                                                            set_update_installing.set(true);
-                                                            set_update_error.set(None);
-                                                            let v = ver.clone();
-                                                            let n = an.clone();
-                                                            let u = au.clone();
-                                                            let reopen: Vec<String> = tabs.with_untracked(|l| {
-                                                                l.iter().map(|t| t.original_path.clone()).collect()
-                                                            });
-                                                            wasm_bindgen_futures::spawn_local(async move {
-                                                                if let Err(err) = tauri_api::download_and_install_update(&v, &n, &u, &reopen).await {
-                                                                    set_update_error.try_set(Some(err));
-                                                                }
-                                                                set_update_installing.try_set(false);
-                                                            });
+                                                            start_in_app_update.run((ver.clone(), an.clone(), au.clone()));
                                                         }
                                                     >
                                                         {i18n.t("updates.install", "Update & Restart")}
@@ -3319,7 +3595,7 @@ pub fn App() -> impl IntoView {
                                         storage_set(AUTO_UPDATE_KEY, if checked { "true" } else { "false" });
                                     }
                                 />
-                                <span>{move || i18n.t("updates.auto_opt_in", "Check GitHub Releases on startup (off by default)")}</span>
+                                <span>{move || i18n.t("updates.auto_opt_in", "Automatically check for updates when online")}</span>
                             </label>
                         </div>
                     </div>
@@ -3681,5 +3957,23 @@ mod tab_tests {
         insert_tab(&mut list, recovered, &session);
         assert_eq!(list[0].original_path, "/docs/real.pdf");
         assert!(list[0].dirty);
+    }
+
+    #[test]
+    fn extract_release_highlights_cleans_markdown_and_caps_lines() {
+        let notes = "## What's New\n\n- **Faster** rendering pipeline\n* Added `cite` CLI command\n---\n- Third highlight item\n- Fourth highlight ignored\n";
+        let lines = super::extract_release_highlights(notes, 3);
+        assert_eq!(
+            lines,
+            vec![
+                "Faster rendering pipeline",
+                "Added cite CLI command",
+                "Third highlight item",
+            ]
+        );
+        let long = format!("- {}", "a".repeat(140));
+        let capped = super::extract_release_highlights(&long, 1);
+        assert!(capped[0].ends_with("..."));
+        assert!(capped[0].chars().count() <= 110);
     }
 }
