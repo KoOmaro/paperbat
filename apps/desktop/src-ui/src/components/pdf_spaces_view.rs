@@ -1,7 +1,8 @@
 use crate::i18n::use_i18n;
 use crate::icons::*;
 use crate::tauri_api::{
-    self, PdfMetadata, PdfSummary, QuoteCitation, SearchHit, format_bytes, storage_get, storage_set,
+    self, IndexSearchHit, IndexUpdateReport, PdfMetadata, PdfSummary, QuoteCitation, SearchHit,
+    format_bytes, storage_get, storage_set,
 };
 use crate::tool_registry::HomePrefs;
 use crate::types::StatusKind;
@@ -27,6 +28,27 @@ fn copy_text_to_clipboard(text: &str) -> bool {
 }
 
 const SPACES_STORAGE_KEY: &str = "paperbat.spaces.v1";
+const INDEX_DIR_STORAGE_KEY: &str = "paperbat.spaces.index_dir.v1";
+const INDEX_FILE_STORAGE_KEY: &str = "paperbat.spaces.index_path.v1";
+
+fn default_index_path_for_dir(dir: &str) -> String {
+    let trimmed = dir.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.contains('\\') {
+        format!("{trimmed}\\.paperbat-search-index.json")
+    } else {
+        format!("{trimmed}/.paperbat-search-index.json")
+    }
+}
+
+fn path_basename(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SpaceFile {
@@ -92,6 +114,16 @@ pub fn PdfSpacesView(
     let (query, set_query) = signal(String::new());
     let (cross_hits, set_cross_hits) = signal::<Vec<CrossFileHit>>(Vec::new());
     let (quote_hits, set_quote_hits) = signal::<Vec<QuoteCitation>>(Vec::new());
+    let init_idx_dir = storage_get(INDEX_DIR_STORAGE_KEY).unwrap_or_default();
+    let init_idx_file = storage_get(INDEX_FILE_STORAGE_KEY)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_index_path_for_dir(&init_idx_dir));
+    let (index_dir, set_index_dir) = signal(init_idx_dir);
+    let (index_file, set_index_file) = signal(init_idx_file);
+    let (index_recursive, set_index_recursive) = signal(true);
+    let (index_query, set_index_query) = signal(String::new());
+    let (index_report, set_index_report) = signal::<Option<IndexUpdateReport>>(None);
+    let (index_hits, set_index_hits) = signal::<Vec<IndexSearchHit>>(Vec::new());
     let (busy, set_busy) = signal(false);
 
     // Persist spaces to localStorage whenever they change
@@ -542,6 +574,83 @@ pub fn PdfSpacesView(
         });
     };
 
+    let handle_pick_index_dir = move |_| {
+        wasm_bindgen_futures::spawn_local(async move {
+            let Some(dir) = tauri_api::pick_output_dir().await else {
+                return;
+            };
+            let idx_path = default_index_path_for_dir(&dir);
+            storage_set(INDEX_DIR_STORAGE_KEY, &dir);
+            storage_set(INDEX_FILE_STORAGE_KEY, &idx_path);
+            set_index_dir.set(dir);
+            set_index_file.set(idx_path);
+            set_index_report.set(None);
+            set_index_hits.set(Vec::new());
+        });
+    };
+
+    let handle_build_index = move |_| {
+        let dir = index_dir.get_untracked().trim().to_string();
+        let idx = index_file.get_untracked().trim().to_string();
+        if dir.is_empty() || idx.is_empty() {
+            return;
+        }
+        let rec = index_recursive.get_untracked();
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::build_or_update_search_index(&dir, &idx, rec).await {
+                Ok(rep) => {
+                    let msg = i18n.tf(
+                        "spaces.status_index_built",
+                        "Indexed {total} PDF(s) ({updated} updated, {skipped} unchanged, {pruned} pruned).",
+                        &[
+                            ("total", &rep.total_documents.to_string()),
+                            ("updated", &rep.indexed_documents.to_string()),
+                            ("skipped", &rep.skipped_unchanged.to_string()),
+                            ("pruned", &rep.pruned_documents.to_string()),
+                        ],
+                    );
+                    set_index_report.set(Some(rep));
+                    on_status.run((StatusKind::Ok, msg));
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.set(false);
+        });
+    };
+
+    let handle_search_index = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let idx = index_file.get_untracked().trim().to_string();
+        let q = index_query.get_untracked().trim().to_string();
+        if idx.is_empty() || q.is_empty() {
+            return;
+        }
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::search_local_index(&idx, &q, 30).await {
+                Ok(hits) => {
+                    let count = hits.len();
+                    set_index_hits.set(hits);
+                    on_status.run((
+                        if count > 0 {
+                            StatusKind::Ok
+                        } else {
+                            StatusKind::Idle
+                        },
+                        i18n.tf(
+                            "spaces.status_index_hits",
+                            "Found {count} hit(s) in local index.",
+                            &[("count", &count.to_string())],
+                        ),
+                    ));
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.set(false);
+        });
+    };
+
     view! {
         <div class="home-main" style="padding:20px 28px 36px">
             <div class="hero-banner" style="padding:24px 26px">
@@ -766,6 +875,130 @@ pub fn PdfSpacesView(
                     </div>
                 </div>
             </div>
+
+            // Persistent Local Folder Search Index (Offline JSON)
+            <section class="home-panel" style="margin-top:16px">
+                <div class="home-panel-header">
+                    <div>
+                        <h2>{move || i18n.t("spaces.index_title", "Folder Search Index (Offline)")}</h2>
+                        <p class="home-panel-sub">
+                            {move || i18n.t("spaces.index_sub", "Build an incremental local index for a folder of PDFs to search instantly across large collections.")}
+                        </p>
+                    </div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                        <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-muted);cursor:pointer">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || index_recursive.get()
+                                on:change=move |ev| set_index_recursive.set(event_target_checked(&ev))
+                            />
+                            <span>{move || i18n.t("spaces.index_recursive", "Subfolders")}</span>
+                        </label>
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            disabled=move || busy.get()
+                            on:click=handle_pick_index_dir
+                        >
+                            {svg_icon(IC_FOLDER, 13, "currentColor")}
+                            <span>{move || i18n.t("spaces.index_pick_folder", "Pick Folder")}</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-primary"
+                            disabled=move || busy.get() || index_dir.get().trim().is_empty()
+                            on:click=handle_build_index
+                        >
+                            {svg_icon(IC_LAYERS, 13, "currentColor")}
+                            <span>{move || i18n.t("spaces.index_build", "Build / Update Index")}</span>
+                        </button>
+                    </div>
+                </div>
+
+                <Show when=move || !index_dir.get().trim().is_empty()>
+                    <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:8px;word-break:break-all">
+                        {move || format!("{} -> {}", index_dir.get(), index_file.get())}
+                    </div>
+                </Show>
+
+                {move || index_report.get().map(|rep| view! {
+                    <div style="font-size:11.5px;color:var(--green-text);margin-bottom:8px">
+                        {i18n.tf(
+                            "spaces.status_index_built",
+                            "Indexed {total} PDF(s) ({updated} updated, {skipped} unchanged, {pruned} pruned).",
+                            &[
+                                ("total", &rep.total_documents.to_string()),
+                                ("updated", &rep.indexed_documents.to_string()),
+                                ("skipped", &rep.skipped_unchanged.to_string()),
+                                ("pruned", &rep.pruned_documents.to_string()),
+                            ],
+                        )}
+                    </div>
+                })}
+
+                <form on:submit=handle_search_index style="display:flex;gap:8px;align-items:center">
+                    <input
+                        type="text"
+                        class="input"
+                        prop:value=move || index_query.get()
+                        on:input=move |ev| set_index_query.set(event_target_value(&ev))
+                        placeholder=move || i18n.t("spaces.index_query_placeholder", "Search terms in your indexed folder…")
+                    />
+                    <button
+                        type="submit"
+                        class="btn btn-sm btn-primary"
+                        disabled=move || busy.get() || index_file.get().trim().is_empty() || index_query.get().trim().is_empty()
+                        style="white-space:nowrap"
+                    >
+                        {svg_icon(IC_SEARCH, 13, "currentColor")}
+                        <span>{move || i18n.t("spaces.index_search_btn", "Search Index")}</span>
+                    </button>
+                </form>
+
+                <Show when=move || !index_hits.get().is_empty()>
+                    <div style="margin-top:10px">
+                        {move || {
+                            index_hits
+                                .get()
+                                .into_iter()
+                                .map(|h| {
+                                    let open_path = h.path.clone();
+                                    let fname = path_basename(&h.path);
+                                    let page_s = h.page_number.to_string();
+                                    let cnt = h.match_count.to_string();
+                                    view! {
+                                        <div class="space-hit-row">
+                                            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                                                <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
+                                                    {svg_icon(IC_FILE, 14, "var(--crimson-text)")}
+                                                    <strong style="color:var(--text)">{fname}</strong>
+                                                    <span class="all-tools-category-count">
+                                                        {move || i18n.tf("common.page_n_colon", "Page {page}:", &[("page", &page_s)])}
+                                                    </span>
+                                                    <span class="all-tools-category-count">
+                                                        {move || i18n.tf("spaces.hit_count", "{count} hit(s)", &[("count", &cnt)])}
+                                                    </span>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-sm"
+                                                    on:click=move |_| on_open_pdf.run(open_path.clone())
+                                                >
+                                                    {svg_icon(IC_ARROW_RIGHT, 12, "currentColor")}
+                                                    <span>{move || i18n.t("common.open", "Open")}</span>
+                                                </button>
+                                            </div>
+                                            <div class="space-hit-snippet">
+                                                {format!("\u{2026}{}\u{2026}", h.snippet)}
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </div>
+                </Show>
+            </section>
 
             <Show when=move || !quote_hits.get().is_empty()>
                 <section class="home-panel" style="margin-top:16px">

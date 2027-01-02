@@ -1637,6 +1637,57 @@ pub async fn flatten_pdf(input: &str, output: &str) -> Result<usize, String> {
     .await
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexUpdateReport {
+    pub index_path: String,
+    pub total_documents: usize,
+    pub indexed_documents: usize,
+    pub skipped_unchanged: usize,
+    pub pruned_documents: usize,
+    pub failed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexSearchHit {
+    pub path: String,
+    pub page_number: u32,
+    pub match_count: usize,
+    pub score: f32,
+    pub snippet: String,
+}
+
+pub async fn build_or_update_search_index(
+    dir: &str,
+    index_path: &str,
+    recursive: bool,
+) -> Result<IndexUpdateReport, String> {
+    tauri_invoke(
+        "cmd_build_or_update_search_index",
+        &serde_json::json!({
+            "dir": dir,
+            "indexPath": index_path,
+            "recursive": recursive,
+        }),
+    )
+    .await
+}
+
+pub async fn search_local_index(
+    index_path: &str,
+    query: &str,
+    max_results: usize,
+) -> Result<Vec<IndexSearchHit>, String> {
+    tauri_invoke(
+        "cmd_search_local_index",
+        &serde_json::json!({
+            "indexPath": index_path,
+            "query": query,
+            "maxResults": max_results,
+        }),
+    )
+    .await
+}
+
 pub async fn preflight_audit(path: &str) -> Result<PreflightReport, String> {
     tauri_invoke("cmd_preflight_audit", &serde_json::json!({ "path": path })).await
 }
