@@ -1,19 +1,20 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pdf_core::{
     CertSignOptions, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
-    HeaderFooterConfig, ImageExportFormat, MeasurementKind, MeasurementUnit, NewFormField,
-    NormPoint, NormalizedRect, OcrRunOptions, PageSizePreset, PdfALevel, PreflightProfile,
-    ProtectPermissions, RedactPreset, RgbColor, SignatureExtractOptions, SigningIdentity,
-    SigningTime, add_bookmark, add_form_field, add_header_footer_bates, add_highlight_rect,
-    add_redact_rect, add_stamp, add_sticky_note, add_text_annotation, add_watermark,
-    annotate_measurement, build_or_update_search_index, burst_pdf, calibrate_scale, compare_pdfs,
-    compare_pdfs_all_pages, compress_pdf, convert_to_pdfa, create_template_pdf_localized,
-    crop_pages, delete_bookmark, docx_to_pdf, export_pages_to_images, export_tables_to_csv,
-    export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown,
-    extract_ocr_suspects, extract_signature_image, extract_tables, extract_text, fill_form_fields,
-    flatten_pdf, images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page,
-    inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields, measure_on_page, merge_pdfs,
-    ocr_confidence_summary, ocr_pdf_with_options, parse_page_ranges, preflight_audit_with_profile,
+    HeaderFooterConfig, ImageExportFormat, InkStroke, InkStrokeRef, MeasurementKind,
+    MeasurementUnit, NewFormField, NormPoint, NormalizedRect, OcrRunOptions, PageSizePreset,
+    PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset, RgbColor,
+    SignatureExtractOptions, SigningIdentity, SigningTime, add_bookmark, add_form_field,
+    add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note,
+    add_text_annotation, add_watermark, annotate_measurement, build_or_update_search_index,
+    burst_pdf, calibrate_scale, compare_pdfs, compare_pdfs_all_pages, compress_pdf,
+    convert_to_pdfa, create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf,
+    edit_ink, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx, export_to_docx,
+    export_to_html, export_to_markdown, extract_ocr_suspects, extract_signature_image,
+    extract_tables, extract_text, fill_form_fields, flatten_pdf, images_to_pdf, insert_blank_page,
+    insert_file_pages_after, insert_image_on_page, inspect_pdf, inspect_signatures, list_bookmarks,
+    list_form_fields, list_ink_strokes, measure_on_page, merge_pdfs, ocr_confidence_summary,
+    ocr_pdf_with_options, parse_page_ranges, preflight_audit_with_profile,
     protect_pdf_with_permissions, redact_text_patterns, render_page_png, resize_pages,
     rotate_pages, sanitize_pdf_deep, search_local_index, search_text, sign_pdf_with_certificate,
     split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
@@ -36,6 +37,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "pdf_list_forms",
     "pdf_preflight",
     "pdf_validate_pdfa",
+    "pdf_list_ink_strokes",
     "pdf_compare",
     "pdf_compare_all",
     "pdf_extract_tables",
@@ -1603,6 +1605,37 @@ fn tool_definitions_part3() -> Value {
             }
     },
     {
+            "name": "pdf_list_ink_strokes",
+            "description": "List stored /Ink annotation strokes (with stroke references and pressure values) in a PDF.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "path": { "type": "string" }
+                    },
+                    "required": ["path"]
+            }
+    },
+    {
+            "name": "pdf_edit_ink",
+            "description": "Add and/or erase /Ink annotation strokes (with pen pressure, width, and RGB color) in a single save pass.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "output": { "type": "string" },
+                            "erase": {
+                                    "type": "array",
+                                    "description": "Array of { page, annot_index, stroke_index } objects to erase."
+                            },
+                            "add": {
+                                    "type": "array",
+                                    "description": "Array of { page, points: [{ x, y, pressure }], width, color: { r, g, b } } strokes to add."
+                            }
+                    },
+                    "required": ["input", "output"]
+            }
+    },
+    {
             "name": "pdf_search",
             "description": "Search for text across all pages of a PDF.",
             "inputSchema": {
@@ -2700,6 +2733,40 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
                 .map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": to_pretty_json(&report)? }]))
         }
+        "pdf_list_ink_strokes" => {
+            let path = policy.check_read_path(&get_str("path")?)?;
+            let strokes = list_ink_strokes(&path).map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&strokes)? }]))
+        }
+        "pdf_edit_ink" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
+            let erase: Vec<InkStrokeRef> = match args.get("erase") {
+                Some(v) => {
+                    serde_json::from_value(v.clone()).map_err(|e| format!("Invalid erase: {e}"))?
+                }
+                None => Vec::new(),
+            };
+            let add: Vec<InkStroke> = match args.get("add") {
+                Some(v) => {
+                    serde_json::from_value(v.clone()).map_err(|e| format!("Invalid add: {e}"))?
+                }
+                None => Vec::new(),
+            };
+            if erase.is_empty() && add.is_empty() {
+                return Err("Provide at least one stroke in 'erase' or 'add'".into());
+            }
+            edit_ink(&input, &erase, &add, &output).map_err(|e| e.to_string())?;
+            Ok(json!([{
+                "type": "text",
+                "text": format!(
+                    "Updated /Ink annotations (erased {}, added {}) -> {}",
+                    erase.len(),
+                    add.len(),
+                    output.display()
+                )
+            }]))
+        }
         "pdf_search" => {
             let path = policy.check_read_path(&get_str("path")?)?;
             let hits = search_text(&path, &get_str("query")?).map_err(|e| e.to_string())?;
@@ -2787,7 +2854,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names.len(), 59);
+        assert_eq!(names.len(), 61);
         for expected in [
             "pdf_word_to_pdf",
             "pdf_template",
@@ -2801,6 +2868,8 @@ mod tests {
             "pdf_export_tables",
             "pdf_validate_pdfa",
             "pdf_convert_pdfa",
+            "pdf_list_ink_strokes",
+            "pdf_edit_ink",
             "pdf_index_build",
             "pdf_index_search",
             "pdf_measure",
@@ -2847,6 +2916,7 @@ mod tests {
         assert!(dispatch_tool("pdf_index_build", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_annotate_measurement", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_convert_pdfa", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_edit_ink", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_add_bookmark", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_delete_bookmark", &json!({}), &ro).is_err());
         assert!(
@@ -2857,6 +2927,55 @@ mod tests {
             )
             .is_ok()
         );
+        // Round-trip /Ink add -> list (read-only allowed) -> erase.
+        let inked = base.join("inked.pdf");
+        dispatch_tool(
+            "pdf_edit_ink",
+            &json!({
+                "input": template.to_str().unwrap(),
+                "output": inked.to_str().unwrap(),
+                "add": [{
+                    "page": 1,
+                    "points": [
+                        { "x": 0.1, "y": 0.2, "pressure": 0.4 },
+                        { "x": 0.3, "y": 0.4, "pressure": 0.8 }
+                    ],
+                    "width": 2.5,
+                    "color": { "r": 0.0, "g": 0.2, "b": 0.8 }
+                }]
+            }),
+            &policy,
+        )
+        .unwrap();
+        let listed = dispatch_tool(
+            "pdf_list_ink_strokes",
+            &json!({ "path": inked.to_str().unwrap() }),
+            &ro,
+        )
+        .unwrap();
+        let strokes: Vec<Value> =
+            serde_json::from_str(listed[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(strokes.len(), 1);
+        let erased = base.join("erased.pdf");
+        dispatch_tool(
+            "pdf_edit_ink",
+            &json!({
+                "input": inked.to_str().unwrap(),
+                "output": erased.to_str().unwrap(),
+                "erase": [strokes[0]["at"].clone()]
+            }),
+            &policy,
+        )
+        .unwrap();
+        let after = dispatch_tool(
+            "pdf_list_ink_strokes",
+            &json!({ "path": erased.to_str().unwrap() }),
+            &ro,
+        )
+        .unwrap();
+        let remaining: Vec<Value> =
+            serde_json::from_str(after[0]["text"].as_str().unwrap()).unwrap();
+        assert!(remaining.is_empty());
         assert!(
             dispatch_tool(
                 "pdf_search",

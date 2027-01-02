@@ -5,25 +5,26 @@ mod mcp;
 use clap::{Parser, Subcommand, ValueEnum};
 use pdf_core::{
     CertSignOptions, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
-    HeaderFooterConfig, ImageExportFormat, MeasurementKind, MeasurementUnit, NewFormField,
-    NewIdentity, NormPoint, NormalizedRect, PageSizePreset, PageTransform, PdfALevel,
-    PreflightProfile, ProtectPermissions, RedactPreset, RgbColor, SignatureExtractOptions,
-    SigningIdentity, SigningTime, TemplateKind, TextEditStyle, add_bookmark, add_form_field,
-    add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note,
-    add_text_annotation, add_watermark, annotate_measurement, build_or_update_search_index,
-    burst_pdf, calibrate_scale, compare_pdfs, compare_pdfs_all_pages, compress_pdf,
-    convert_to_pdfa, create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized,
-    crop_pages, delete_bookmark, docx_to_pdf, edit_text_block_styled, export_pages_to_images,
-    export_tables_to_csv, export_tables_to_xlsx, export_to_docx, export_to_html,
-    export_to_markdown, extract_ocr_suspects, extract_signature_image, extract_tables,
-    extract_text, fill_form_fields, find_and_replace_text, flatten_pdf, images_to_pdf,
-    insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_page_elements,
-    inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields, measure_on_page, merge_pdfs,
-    ocr_confidence_summary, ocr_pdf_with_options, ocr_status_with_models_dir, parse_page_ranges,
-    preflight_audit_with_profile, protect_pdf_with_permissions, redact_text_patterns,
-    reorder_and_transform, resize_pages, rotate_pages, sanitize_pdf_deep, search_local_index,
-    search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
-    stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa, write_identity_file,
+    HeaderFooterConfig, ImageExportFormat, InkStroke, InkStrokeRef, MeasurementKind,
+    MeasurementUnit, NewFormField, NewIdentity, NormPoint, NormalizedRect, PageSizePreset,
+    PageTransform, PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset, RgbColor,
+    SignatureExtractOptions, SigningIdentity, SigningTime, TemplateKind, TextEditStyle,
+    add_bookmark, add_form_field, add_header_footer_bates, add_highlight_rect, add_redact_rect,
+    add_stamp, add_sticky_note, add_text_annotation, add_watermark, annotate_measurement,
+    build_or_update_search_index, burst_pdf, calibrate_scale, compare_pdfs, compare_pdfs_all_pages,
+    compress_pdf, convert_to_pdfa, create_identity_pkcs12, create_sample_pdf,
+    create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf, edit_ink,
+    edit_text_block_styled, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx,
+    export_to_docx, export_to_html, export_to_markdown, extract_ocr_suspects,
+    extract_signature_image, extract_tables, extract_text, fill_form_fields, find_and_replace_text,
+    flatten_pdf, images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page,
+    inspect_page_elements, inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields,
+    list_ink_strokes, measure_on_page, merge_pdfs, ocr_confidence_summary, ocr_pdf_with_options,
+    ocr_status_with_models_dir, parse_page_ranges, preflight_audit_with_profile,
+    protect_pdf_with_permissions, redact_text_patterns, reorder_and_transform, resize_pages,
+    rotate_pages, sanitize_pdf_deep, search_local_index, search_text, sign_pdf_with_certificate,
+    split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
+    validate_pdfa, write_identity_file,
 };
 use pdf_core::{DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrRunOptions, RECOGNITION_MODEL_FILE};
 use std::collections::HashMap;
@@ -542,6 +543,20 @@ enum Commands {
         output: PathBuf,
         #[arg(long)]
         json: bool,
+    },
+    /// List stored /Ink annotation strokes with their references and pressure values
+    ListInk { input: PathBuf },
+    /// Add and/or erase /Ink annotation strokes in one save pass
+    EditInk {
+        input: PathBuf,
+        /// JSON array of InkStrokeRef objects to erase
+        #[arg(long)]
+        erase_json: Option<String>,
+        /// JSON array of InkStroke objects to add
+        #[arg(long)]
+        add_json: Option<String>,
+        #[arg(short, long)]
+        output: PathBuf,
     },
     /// List document bookmarks / outlines
     Bookmarks {
@@ -1724,6 +1739,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+        }
+        Commands::ListInk { input } => {
+            let strokes = list_ink_strokes(&input)?;
+            println!("{}", serde_json::to_string_pretty(&strokes)?);
+        }
+        Commands::EditInk {
+            input,
+            erase_json,
+            add_json,
+            output,
+        } => {
+            let erase: Vec<InkStrokeRef> = match erase_json {
+                Some(raw) => {
+                    serde_json::from_str(&raw).map_err(|e| format!("Invalid --erase-json: {e}"))?
+                }
+                None => Vec::new(),
+            };
+            let add: Vec<InkStroke> = match add_json {
+                Some(raw) => {
+                    serde_json::from_str(&raw).map_err(|e| format!("Invalid --add-json: {e}"))?
+                }
+                None => Vec::new(),
+            };
+            if erase.is_empty() && add.is_empty() {
+                return Err("Provide at least one of --erase-json or --add-json".into());
+            }
+            edit_ink(&input, &erase, &add, &output)?;
+            println!(
+                "Updated /Ink annotations (erased {}, added {}) -> {}",
+                erase.len(),
+                add.len(),
+                output.display()
+            );
         }
         Commands::ConvertPdfa {
             input,
