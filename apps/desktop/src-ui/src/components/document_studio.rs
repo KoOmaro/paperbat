@@ -2055,6 +2055,9 @@ pub fn DocumentStudio(
     let (ocr_dpi, set_ocr_dpi) = signal::<u32>(init_home_prefs.default_ocr_dpi);
     let (ocr_force, set_ocr_force) = signal(init_home_prefs.default_ocr_force);
     let (ocr_progress, set_ocr_progress) = signal::<Option<(u32, u32, String)>>(None);
+    let (ocr_last_pages, set_ocr_last_pages) = signal::<Vec<tauri_api::OcrPageResult>>(Vec::new());
+    let (ocr_min_conf, set_ocr_min_conf) = signal::<f32>(75.0);
+    let (show_ocr_suspects, set_show_ocr_suspects) = signal(true);
     // PP-OCR Arabic-script model pack download state.
     let (ppocr_downloading, set_ppocr_downloading) = signal(false);
     let (ppocr_dl_progress, set_ppocr_dl_progress) =
@@ -2186,6 +2189,7 @@ pub fn DocumentStudio(
                         let engine = res.engine_used.clone();
                         let words = res.total_words;
                         let pages_n = res.pages_processed;
+                        set_ocr_last_pages.try_set(res.pages);
                         set_extracted_text.try_set(Some(res.text));
                         set_right_tab.try_set(Some(RightDrawerTab::Text));
                         on_apply_edit.run(AppliedEdit {
@@ -2987,6 +2991,7 @@ pub fn DocumentStudio(
                 set_pending_insert_image_preview.set(None);
                 set_pending_insert_image_aspect.set(None);
                 set_organize_grid_open.set(false);
+                set_ocr_last_pages.set(Vec::new());
             } else {
                 set_active_index.update(|cur| {
                     let max_idx = (page_count as usize).saturating_sub(1);
@@ -7932,6 +7937,107 @@ pub fn DocumentStudio(
                                         {svg_icon(IC_SEARCH, 13, "currentColor")}
                                         " " {move || i18n.t("studio.ocr.action", "Make Searchable PDF (OCR)")}
                                     </button>
+
+                                    <Show when=move || !ocr_last_pages.get().is_empty()>
+                                        <div style="border-top:1px solid var(--border-subtle);padding-top:10px;margin-top:6px;display:flex;flex-direction:column;gap:8px">
+                                            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                                                <strong style="font-size:11.5px;color:var(--text)">
+                                                    {move || i18n.t("studio.ocr.suspects_title", "Low-Confidence Suspects")}
+                                                </strong>
+                                                <button
+                                                    type="button"
+                                                    class="mini-btn"
+                                                    title=move || i18n.t("studio.ocr.suspects_clear", "Clear")
+                                                    on:click=move |_| set_ocr_last_pages.set(Vec::new())
+                                                >
+                                                    {svg_icon(IC_X, 12, "currentColor")}
+                                                </button>
+                                            </div>
+                                            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11.5px">
+                                                <label style="display:inline-flex;align-items:center;gap:5px;color:var(--text-muted);cursor:pointer">
+                                                    <input
+                                                        type="checkbox"
+                                                        prop:checked=move || show_ocr_suspects.get()
+                                                        on:change=move |ev| set_show_ocr_suspects.set(event_target_checked(&ev))
+                                                    />
+                                                    <span>{move || i18n.t("studio.ocr.suspects_highlight", "Highlight on page")}</span>
+                                                </label>
+                                                <select
+                                                    class="select"
+                                                    style="font-size:11px;padding:2px 6px"
+                                                    prop:value=move || format!("{:.0}", ocr_min_conf.get())
+                                                    on:change=move |ev| {
+                                                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                            set_ocr_min_conf.set(v.clamp(0.0, 100.0));
+                                                        }
+                                                    }
+                                                >
+                                                    <option value="60">"< 60%"</option>
+                                                    <option value="75">"< 75%"</option>
+                                                    <option value="85">"< 85%"</option>
+                                                    <option value="90">"< 90%"</option>
+                                                </select>
+                                            </div>
+                                            {move || {
+                                                let last = ocr_last_pages.get();
+                                                let thr = ocr_min_conf.get();
+                                                let (scored, avg_opt, suspects) = collect_ocr_suspects(&last, thr);
+                                                let avg_s = avg_opt
+                                                    .map(|v| format!("{v:.1}%"))
+                                                    .unwrap_or_else(|| "n/a".to_string());
+                                                let suspect_count = suspects.len();
+                                                view! {
+                                                    <div style="font-size:11px;color:var(--text-muted)">
+                                                        {i18n.tf(
+                                                            "studio.ocr.suspects_summary",
+                                                            "Avg: {avg} · Scored: {scored} · Suspects: {count}",
+                                                            &[
+                                                                ("avg", &avg_s),
+                                                                ("scored", &scored.to_string()),
+                                                                ("count", &suspect_count.to_string()),
+                                                            ],
+                                                        )}
+                                                    </div>
+                                                    {if suspects.is_empty() {
+                                                        view! {
+                                                            <div style="font-size:11px;color:var(--green-text)">
+                                                                {i18n.t("studio.ocr.suspects_none", "No low-confidence words at this threshold.")}
+                                                            </div>
+                                                        }.into_any()
+                                                    } else {
+                                                        view! {
+                                                            <div style="max-height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:4px">
+                                                                {suspects.into_iter().take(40).map(|s| {
+                                                                    let pnum = s.page;
+                                                                    let label = format!("p.{} [{:.0}%] {}", s.page, s.confidence_pct, s.text);
+                                                                    let title_attr = label.clone();
+                                                                    view! {
+                                                                        <button
+                                                                            type="button"
+                                                                            class="btn btn-sm"
+                                                                            style="justify-content:flex-start;text-align:start;font-size:11px;padding:4px 7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+                                                                            title=title_attr
+                                                                            on:click=move |_| {
+                                                                                let found = pages.with_untracked(|list| {
+                                                                                    list.iter().position(|it| it.source_page == pnum)
+                                                                                });
+                                                                                if let Some(idx) = found {
+                                                                                    set_active_index.set(idx);
+                                                                                    scroll_to_page_after_layout(idx);
+                                                                                }
+                                                                            }
+                                                                        >
+                                                                            {label}
+                                                                        </button>
+                                                                    }
+                                                                }).collect_view()}
+                                                            </div>
+                                                        }.into_any()
+                                                    }}
+                                                }
+                                            }}
+                                        </div>
+                                    </Show>
                                 </div>
                             }.into_any(),
 
@@ -9877,6 +9983,30 @@ pub fn DocumentStudio(
                                                                 </div>
                                                             }
                                                         })
+                                                    }}
+                                                </Show>
+
+                                                // Passive low-confidence OCR suspect highlights
+                                                <Show when=move || show_ocr_suspects.get() && !ocr_last_pages.get().is_empty()>
+                                                    {move || {
+                                                        let last = ocr_last_pages.get();
+                                                        let thr = ocr_min_conf.get();
+                                                        let (_, _, suspects) = collect_ocr_suspects(&last, thr);
+                                                        suspects
+                                                            .into_iter()
+                                                            .filter(|s| s.page == src_page)
+                                                            .map(|s| {
+                                                                let style_str = format!(
+                                                                    "position:absolute;pointer-events:none;left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%;background:rgba(245,158,11,0.28);border:1.5px solid rgba(217,119,6,0.85);border-radius:2px;z-index:6;",
+                                                                    s.x.clamp(0.0, 1.0) * 100.0,
+                                                                    s.y.clamp(0.0, 1.0) * 100.0,
+                                                                    s.width.clamp(0.005, 1.0) * 100.0,
+                                                                    s.height.clamp(0.008, 1.0) * 100.0,
+                                                                );
+                                                                let tip = format!("{} ({:.0}%)", s.text, s.confidence_pct);
+                                                                view! { <div style=style_str title=tip /> }
+                                                            })
+                                                            .collect_view()
                                                     }}
                                                 </Show>
 
@@ -12713,5 +12843,121 @@ mod form_designer_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct OcrSuspectBox {
+    page: u32,
+    text: String,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    confidence_pct: f32,
+}
+
+fn normalize_ocr_conf_pct(raw: f32) -> f32 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let scaled = if raw <= 1.0 { raw * 100.0 } else { raw };
+    scaled.clamp(0.0, 100.0)
+}
+
+fn collect_ocr_suspects(
+    pages: &[tauri_api::OcrPageResult],
+    min_conf_pct: f32,
+) -> (usize, Option<f32>, Vec<OcrSuspectBox>) {
+    let threshold = if min_conf_pct.is_finite() {
+        min_conf_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let mut scored = 0usize;
+    let mut sum = 0.0_f64;
+    let mut suspects = Vec::new();
+    for page in pages {
+        for word in &page.words {
+            let Some(raw) = word.confidence else {
+                continue;
+            };
+            let pct = normalize_ocr_conf_pct(raw);
+            scored += 1;
+            sum += f64::from(pct);
+            if pct < threshold {
+                suspects.push(OcrSuspectBox {
+                    page: page.page,
+                    text: word.text.clone(),
+                    x: word.x,
+                    y: word.y,
+                    width: word.width,
+                    height: word.height,
+                    confidence_pct: pct,
+                });
+            }
+        }
+    }
+    suspects.sort_by(|a, b| {
+        a.confidence_pct
+            .total_cmp(&b.confidence_pct)
+            .then_with(|| a.page.cmp(&b.page))
+    });
+    let avg = (scored > 0).then(|| (sum / scored as f64) as f32);
+    (scored, avg, suspects)
+}
+
+#[cfg(test)]
+mod ocr_suspect_ui_tests {
+    use super::collect_ocr_suspects;
+    use crate::tauri_api::{OcrPageResult, OcrWord};
+
+    #[test]
+    fn normalizes_ppocr_and_tesseract_confidence_and_sorts_lowest_first() {
+        let pages = vec![OcrPageResult {
+            page: 2,
+            word_count: 3,
+            text: "alpha beta gamma".to_string(),
+            words: vec![
+                OcrWord {
+                    text: "alpha".to_string(),
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.1,
+                    height: 0.03,
+                    confidence: Some(0.95),
+                },
+                OcrWord {
+                    text: "beta".to_string(),
+                    x: 0.2,
+                    y: 0.1,
+                    width: 0.1,
+                    height: 0.03,
+                    confidence: Some(62.0),
+                },
+                OcrWord {
+                    text: "gamma".to_string(),
+                    x: 0.3,
+                    y: 0.1,
+                    width: 0.1,
+                    height: 0.03,
+                    confidence: Some(0.45),
+                },
+                OcrWord {
+                    text: "unscored".to_string(),
+                    x: 0.4,
+                    y: 0.1,
+                    width: 0.1,
+                    height: 0.03,
+                    confidence: None,
+                },
+            ],
+        }];
+        let (scored, avg, suspects) = collect_ocr_suspects(&pages, 75.0);
+        assert_eq!(scored, 3);
+        assert!((avg.unwrap() - ((95.0 + 62.0 + 45.0) / 3.0)).abs() < 0.1);
+        assert_eq!(suspects.len(), 2);
+        assert_eq!(suspects[0].text, "gamma");
+        assert_eq!(suspects[1].text, "beta");
     }
 }

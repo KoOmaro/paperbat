@@ -1741,10 +1741,23 @@ pub struct OcrStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrWord {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OcrPageResult {
     pub page: u32,
     pub word_count: usize,
     pub text: String,
+    #[serde(default)]
+    pub words: Vec<OcrWord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
